@@ -121,4 +121,3 @@ with TestClient(app) as client:
     print("PASS: Stale parent draft merge rejected")
 
 print("\nALL MERGE ENGINE CHECKS PASSED")
-tmp.cleanup()
