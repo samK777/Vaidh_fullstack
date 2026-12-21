@@ -1,0 +1,1048 @@
+import os
+import uuid
+import hashlib
+import hmac
+import secrets
+import base64
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Header
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from sqlalchemy import (
+    create_engine, Column, Integer, String, DateTime, ForeignKey, Text
+)
+from sqlalchemy.orm import declarative_base, sessionmaker, Session
+from cryptography.fernet import Fernet
+
+ROOT = Path(__file__).resolve().parent.parent
+STORAGE = ROOT / "storage"
+STORAGE.mkdir(exist_ok=True)
+
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{ROOT / 'vaidh.db'}")
+SECRET = os.getenv("VAIDH_SECRET", "dev-only-change-this-secret")
+FERNET_KEY = base64.urlsafe_b64encode(
+    hashlib.sha256(SECRET.encode()).digest()
+)
+cipher = Fernet(FERNET_KEY)
+
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+Base = declarative_base()
+
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True)
+    name = Column(String, nullable=False)
+    email = Column(String, unique=True, nullable=False)
+    password_hash = Column(String, nullable=False)
+    role = Column(String, nullable=False)
+
+
+class Firm(Base):
+    __tablename__ = "firms"
+    id = Column(Integer, primary_key=True)
+    name = Column(String, unique=True, nullable=False)
+
+
+class Membership(Base):
+    __tablename__ = "memberships"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    firm_id = Column(Integer, ForeignKey("firms.id"), nullable=False)
+    role = Column(String, nullable=False)
+
+
+class Case(Base):
+    __tablename__ = "cases"
+    id = Column(Integer, primary_key=True)
+    firm_id = Column(Integer, ForeignKey("firms.id"), nullable=False)
+    name = Column(String, nullable=False)
+    client_name = Column(String, nullable=False)
+    description = Column(Text, default="")
+
+
+class CaseAccess(Base):
+    __tablename__ = "case_access"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    case_id = Column(Integer, ForeignKey("cases.id"), nullable=False)
+    role = Column(String, nullable=False)
+
+
+class Document(Base):
+    __tablename__ = "documents"
+    id = Column(Integer, primary_key=True)
+    case_id = Column(Integer, ForeignKey("cases.id"), nullable=False)
+    filename = Column(String, nullable=False)
+    stored_name = Column(String, nullable=False)
+    uploaded_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    version = Column(Integer, default=1)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class Activity(Base):
+    __tablename__ = "activities"
+    id = Column(Integer, primary_key=True)
+    case_id = Column(Integer, ForeignKey("cases.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    action = Column(String, nullable=False)
+    details = Column(Text, default="")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+Base.metadata.create_all(engine)
+
+
+def password_hash(password):
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200000)
+    return base64.b64encode(salt + digest).decode()
+
+
+def verify_password(password, stored):
+    raw = base64.b64decode(stored.encode())
+    salt, expected = raw[:16], raw[16:]
+    actual = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200000)
+    return hmac.compare_digest(actual, expected)
+
+
+def make_token(user_id):
+    expires = int((datetime.now(timezone.utc) + timedelta(hours=12)).timestamp())
+    payload = f"{user_id}:{expires}"
+    signature = hmac.new(SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return base64.urlsafe_b64encode(f"{payload}:{signature}".encode()).decode()
+
+
+def read_token(token):
+    try:
+        decoded = base64.urlsafe_b64decode(token.encode()).decode()
+        user_id, expires, signature = decoded.split(":")
+        payload = f"{user_id}:{expires}"
+        expected = hmac.new(SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(signature, expected):
+            raise ValueError()
+        if int(expires) < int(datetime.now(timezone.utc).timestamp()):
+            raise ValueError()
+        return int(user_id)
+    except Exception:
+        raise HTTPException(401, "Invalid or expired session")
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def current_user(authorization: str = Header(None), db: Session = Depends(get_db)):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Authentication required")
+    user_id = read_token(authorization[7:])
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(401, "User not found")
+    return user
+
+
+def require_case_access(case_id, user, db, write=False):
+    case = db.query(Case).filter(Case.id == case_id).first()
+    if not case:
+        raise HTTPException(404, "Case not found")
+
+    membership = db.query(Membership).filter_by(
+        user_id=user.id, firm_id=case.firm_id
+    ).first()
+    access = db.query(CaseAccess).filter_by(
+        user_id=user.id, case_id=case_id
+    ).first()
+
+    if not membership or not access:
+        raise HTTPException(403, "You do not have access to this case")
+
+    if write and access.role not in ("editor", "partner"):
+        raise HTTPException(403, "Your role cannot modify this case")
+
+    return case, access
+
+
+def seed_database(db):
+    if db.query(User).first():
+        return
+
+    firms = {
+        "mehta": Firm(name="Mehta & Rao Legal"),
+        "iyer": Firm(name="Iyer & Menon Associates"),
+    }
+    db.add_all(firms.values())
+    db.flush()
+
+    users = {}
+    accounts = [
+        ("Maya Sen", "maya@vaidh.demo", "maya123", "partner"),
+        ("Arjun Rao", "arjun@vaidh.demo", "arjun123", "lawyer"),
+        ("Nisha Verma", "nisha@vaidh.demo", "nisha123", "lawyer"),
+        ("Kabir Das", "kabir@vaidh.demo", "kabir123", "reviewer"),
+        ("Leena Shah", "leena@vaidh.demo", "leena123", "partner"),
+    ]
+    for name, email, password, role in accounts:
+        user = User(
+            name=name, email=email,
+            password_hash=password_hash(password), role=role
+        )
+        db.add(user)
+        db.flush()
+        users[email] = user
+
+    db.flush()
+    for email in ("maya@vaidh.demo", "arjun@vaidh.demo",
+                  "nisha@vaidh.demo", "kabir@vaidh.demo"):
+        db.add(Membership(
+            user_id=users[email].id, firm_id=firms["mehta"].id,
+            role=users[email].role
+        ))
+    db.add(Membership(
+        user_id=users["leena@vaidh.demo"].id,
+        firm_id=firms["iyer"].id, role="partner"
+    ))
+
+    sahyadri = Case(
+        firm_id=firms["mehta"].id,
+        name="Sahyadri Components Acquisition",
+        client_name="Sahyadri Components"
+    )
+    aravali = Case(
+        firm_id=firms["mehta"].id,
+        name="Aravali Research Dispute",
+        client_name="Aravali Research"
+    )
+    malabar = Case(
+        firm_id=firms["iyer"].id,
+        name="Malabar Supplier Dispute",
+        client_name="Malabar Trading"
+    )
+    db.add_all([sahyadri, aravali, malabar])
+    db.flush()
+
+    permissions = [
+        ("maya@vaidh.demo", sahyadri, "partner"),
+        ("maya@vaidh.demo", aravali, "partner"),
+        ("arjun@vaidh.demo", sahyadri, "editor"),
+        ("arjun@vaidh.demo", aravali, "editor"),
+        ("nisha@vaidh.demo", sahyadri, "editor"),
+        ("kabir@vaidh.demo", sahyadri, "reviewer"),
+        ("leena@vaidh.demo", malabar, "partner"),
+    ]
+    for email, case, role in permissions:
+        db.add(CaseAccess(user_id=users[email].id, case_id=case.id, role=role))
+
+    db.commit()
+
+
+app = FastAPI(title="Vaidh Workspace API", version="0.1.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+def startup():
+    db = SessionLocal()
+    try:
+        seed_database(db)
+    finally:
+        db.close()
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class AIRequest(BaseModel):
+    selected_text: str
+    instruction: str = "Improve clarity and professionalism"
+
+
+@app.get("/")
+def health():
+    return {"app": "Vaidh", "status": "running", "version": "0.1.0"}
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "healthy"}
+
+
+@app.post("/auth/login")
+def login(data: LoginRequest, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.email == data.email.lower()).first()
+    if not user or not verify_password(data.password, user.password_hash):
+        raise HTTPException(401, "Incorrect email or password")
+    return {
+        "access_token": make_token(user.id),
+        "token_type": "bearer",
+        "user": {"id": user.id, "name": user.name, "email": user.email}
+    }
+
+
+@app.get("/auth/me")
+def me(user: User = Depends(current_user)):
+    return {"id": user.id, "name": user.name, "email": user.email, "role": user.role}
+
+
+@app.get("/cases")
+def list_cases(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    accesses = db.query(CaseAccess).filter_by(user_id=user.id).all()
+    result = []
+    for access in accesses:
+        case = db.query(Case).filter_by(id=access.case_id).first()
+        if case:
+            result.append({
+                "id": case.id,
+                "name": case.name,
+                "client_name": case.client_name,
+                "role": access.role
+            })
+    return result
+
+
+@app.get("/cases/{case_id}")
+def get_case(case_id: int, user: User = Depends(current_user),
+             db: Session = Depends(get_db)):
+    case, access = require_case_access(case_id, user, db)
+    return {
+        "id": case.id, "name": case.name,
+        "client_name": case.client_name, "role": access.role
+    }
+
+
+@app.get("/cases/{case_id}/documents")
+def list_documents(case_id: int, user: User = Depends(current_user),
+                   db: Session = Depends(get_db)):
+    require_case_access(case_id, user, db)
+    docs = db.query(Document).filter_by(case_id=case_id).all()
+    return [{
+        "id": d.id, "filename": d.filename, "version": d.version,
+        "created_at": d.created_at.isoformat()
+    } for d in docs]
+
+
+@app.post("/cases/{case_id}/documents")
+async def upload_document(case_id: int, file: UploadFile = File(...),
+                          user: User = Depends(current_user),
+                          db: Session = Depends(get_db)):
+    require_case_access(case_id, user, db, write=True)
+    allowed = {".pdf", ".docx", ".doc", ".txt"}
+    suffix = Path(file.filename).suffix.lower()
+    if suffix not in allowed:
+        raise HTTPException(400, "Unsupported document type")
+    content = await file.read()
+    if len(content) > 20 * 1024 * 1024:
+        raise HTTPException(413, "File exceeds 20 MB limit")
+
+    stored_name = f"{uuid.uuid4().hex}.enc"
+    (STORAGE / stored_name).write_bytes(cipher.encrypt(content))
+
+    doc = Document(
+        case_id=case_id, filename=Path(file.filename).name,
+        stored_name=stored_name, uploaded_by=user.id
+    )
+    db.add(doc)
+    db.add(Activity(
+        case_id=case_id, user_id=user.id,
+        action="document_uploaded", details="Document uploaded"
+    ))
+    db.commit()
+    db.refresh(doc)
+    return {"id": doc.id, "filename": doc.filename, "version": doc.version}
+
+
+@app.get("/documents/{document_id}/download")
+def download_document(document_id: int, user: User = Depends(current_user),
+                      db: Session = Depends(get_db)):
+    from fastapi.responses import Response
+    doc = db.query(Document).filter_by(id=document_id).first()
+    if not doc:
+        raise HTTPException(404, "Document not found")
+    require_case_access(doc.case_id, user, db)
+    path = STORAGE / doc.stored_name
+    if not path.exists():
+        raise HTTPException(404, "Stored document unavailable")
+    content = cipher.decrypt(path.read_bytes())
+    return Response(
+        content=content,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{doc.filename}"'}
+    )
+
+
+@app.get("/cases/{case_id}/activity")
+def case_activity(case_id: int, user: User = Depends(current_user),
+                  db: Session = Depends(get_db)):
+    require_case_access(case_id, user, db)
+    events = db.query(Activity).filter_by(case_id=case_id).order_by(
+        Activity.created_at.desc()
+    ).limit(100).all()
+    return [{
+        "action": e.action, "details": e.details,
+        "created_at": e.created_at.isoformat()
+    } for e in events]
+
+
+@app.post("/ai/suggest")
+def ai_suggest(data: AIRequest, user: User = Depends(current_user)):
+    if not data.selected_text.strip():
+        raise HTTPException(400, "Select text before requesting a suggestion")
+    return {
+        "mode": "demo",
+        "suggestion": (
+            "DEMO SUGGESTION: "
+            + data.selected_text.strip()
+            + "\n\n[Review this proposed wording before accepting it.]"
+        ),
+        "instruction": data.instruction
+    }
+
+# -------------------------------------------------------------------
+# Collaboration: drafts, branches and anchored review comments
+# -------------------------------------------------------------------
+
+class Draft(Base):
+    __tablename__ = "drafts"
+
+    id = Column(Integer, primary_key=True)
+    case_id = Column(Integer, ForeignKey("cases.id"), nullable=False)
+    title = Column(String, nullable=False)
+    content = Column(Text, default="")
+    version = Column(Integer, default=1, nullable=False)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    updated_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class Branch(Base):
+    __tablename__ = "branches"
+
+    id = Column(Integer, primary_key=True)
+    case_id = Column(Integer, ForeignKey("cases.id"), nullable=False)
+    draft_id = Column(Integer, ForeignKey("drafts.id"), nullable=False)
+    name = Column(String, nullable=False)
+    content = Column(Text, default="")
+    base_version = Column(Integer, nullable=False)
+    version = Column(Integer, default=1, nullable=False)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class ReviewComment(Base):
+    __tablename__ = "review_comments"
+
+    id = Column(Integer, primary_key=True)
+    branch_id = Column(Integer, ForeignKey("branches.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    body = Column(Text, nullable=False)
+    anchor_text = Column(Text, default="")
+    status = Column(String, default="open")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class BranchApproval(Base):
+    __tablename__ = "branch_approvals"
+
+    id = Column(Integer, primary_key=True)
+    branch_id = Column(Integer, ForeignKey("branches.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    approved_version = Column(Integer, nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+Base.metadata.create_all(engine)
+
+
+class DraftCreate(BaseModel):
+    title: str
+    content: str = ""
+
+
+class DraftUpdate(BaseModel):
+    content: str
+    expected_version: int
+
+
+class BranchCreate(BaseModel):
+    name: str
+
+
+class BranchUpdate(BaseModel):
+    content: str
+    expected_version: int
+
+
+class CommentCreate(BaseModel):
+    body: str
+    anchor_text: str = ""
+
+
+def collaboration_role(case_id, user, db):
+    case, access = require_case_access(case_id, user, db)
+    return case, access
+
+
+def serialize_branch(branch):
+    return {
+        "id": branch.id,
+        "case_id": branch.case_id,
+        "draft_id": branch.draft_id,
+        "name": branch.name,
+        "content": branch.content,
+        "base_version": branch.base_version,
+        "version": branch.version,
+        "created_by": branch.created_by,
+        "updated_at": branch.updated_at.isoformat() if branch.updated_at else None,
+    }
+
+
+@app.post("/cases/{case_id}/drafts")
+def create_draft(
+    case_id: int,
+    data: DraftCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_case_access(case_id, user, db, write=True)
+    if not data.title.strip():
+        raise HTTPException(400, "Draft title is required")
+
+    draft = Draft(
+        case_id=case_id,
+        title=data.title.strip(),
+        content=data.content,
+        created_by=user.id,
+        updated_by=user.id,
+    )
+    db.add(draft)
+    db.commit()
+    db.refresh(draft)
+
+    db.add(Activity(
+        case_id=case_id,
+        user_id=user.id,
+        action="draft_created",
+        details="Draft created",
+    ))
+    db.commit()
+
+    return {
+        "id": draft.id,
+        "title": draft.title,
+        "content": draft.content,
+        "version": draft.version,
+    }
+
+
+@app.get("/cases/{case_id}/drafts")
+def list_drafts(
+    case_id: int,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_case_access(case_id, user, db)
+    drafts = db.query(Draft).filter_by(case_id=case_id).order_by(
+        Draft.updated_at.desc()
+    ).all()
+    return [{
+        "id": d.id,
+        "title": d.title,
+        "version": d.version,
+        "updated_at": d.updated_at.isoformat() if d.updated_at else None,
+    } for d in drafts]
+
+
+@app.get("/drafts/{draft_id}")
+def get_draft(
+    draft_id: int,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    draft = db.query(Draft).filter_by(id=draft_id).first()
+    if not draft:
+        raise HTTPException(404, "Draft not found")
+    require_case_access(draft.case_id, user, db)
+    return {
+        "id": draft.id,
+        "case_id": draft.case_id,
+        "title": draft.title,
+        "content": draft.content,
+        "version": draft.version,
+    }
+
+
+@app.put("/drafts/{draft_id}")
+def update_draft(
+    draft_id: int,
+    data: DraftUpdate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    draft = db.query(Draft).filter_by(id=draft_id).with_for_update().first()
+    if not draft:
+        raise HTTPException(404, "Draft not found")
+
+    require_case_access(draft.case_id, user, db, write=True)
+
+    if draft.version != data.expected_version:
+        raise HTTPException(
+            409,
+            detail={
+                "message": "Draft changed since you last loaded it.",
+                "current_version": draft.version,
+                "current_content": draft.content,
+            },
+        )
+
+    draft.content = data.content
+    draft.version += 1
+    draft.updated_by = user.id
+    draft.updated_at = datetime.now(timezone.utc)
+
+    db.add(Activity(
+        case_id=draft.case_id,
+        user_id=user.id,
+        action="draft_saved",
+        details=f"Draft {draft.id} saved at version {draft.version}",
+    ))
+    db.commit()
+    db.refresh(draft)
+
+    return {"id": draft.id, "content": draft.content, "version": draft.version}
+
+
+@app.post("/drafts/{draft_id}/branches")
+def create_branch(
+    draft_id: int,
+    data: BranchCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    draft = db.query(Draft).filter_by(id=draft_id).first()
+    if not draft:
+        raise HTTPException(404, "Draft not found")
+
+    require_case_access(draft.case_id, user, db, write=True)
+    if not data.name.strip():
+        raise HTTPException(400, "Branch name is required")
+
+    branch = Branch(
+        case_id=draft.case_id,
+        draft_id=draft.id,
+        name=data.name.strip(),
+        content=draft.content,
+        base_version=draft.version,
+        created_by=user.id,
+    )
+    db.add(branch)
+    db.commit()
+    db.refresh(branch)
+    return serialize_branch(branch)
+
+
+@app.get("/cases/{case_id}/branches")
+def list_branches(
+    case_id: int,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_case_access(case_id, user, db)
+    branches = db.query(Branch).filter_by(case_id=case_id).order_by(
+        Branch.id.desc()
+    ).all()
+    return [serialize_branch(b) for b in branches]
+
+
+@app.get("/branches/{branch_id}")
+def get_branch(
+    branch_id: int,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    branch = db.query(Branch).filter_by(id=branch_id).first()
+    if not branch:
+        raise HTTPException(404, "Branch not found")
+    require_case_access(branch.case_id, user, db)
+    return serialize_branch(branch)
+
+
+@app.put("/branches/{branch_id}")
+def update_branch(
+    branch_id: int,
+    data: BranchUpdate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    branch = db.query(Branch).filter_by(id=branch_id).with_for_update().first()
+    if not branch:
+        raise HTTPException(404, "Branch not found")
+
+    require_case_access(branch.case_id, user, db, write=True)
+
+    if branch.version != data.expected_version:
+        raise HTTPException(
+            409,
+            detail={
+                "message": "Branch changed since you last loaded it.",
+                "current_version": branch.version,
+                "current_content": branch.content,
+            },
+        )
+
+    branch.content = data.content
+    branch.version += 1
+    branch.updated_at = datetime.now(timezone.utc)
+
+    db.add(Activity(
+        case_id=branch.case_id,
+        user_id=user.id,
+        action="branch_saved",
+        details=f"Branch {branch.id} saved at version {branch.version}",
+    ))
+    db.commit()
+    db.refresh(branch)
+
+    return serialize_branch(branch)
+
+
+@app.get("/branches/{branch_id}/comments")
+def list_branch_comments(
+    branch_id: int,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    branch = db.query(Branch).filter_by(id=branch_id).first()
+    if not branch:
+        raise HTTPException(404, "Branch not found")
+    require_case_access(branch.case_id, user, db)
+
+    comments = db.query(ReviewComment).filter_by(
+        branch_id=branch_id
+    ).order_by(ReviewComment.created_at.asc()).all()
+
+    return [{
+        "id": c.id,
+        "user_id": c.user_id,
+        "body": c.body,
+        "anchor_text": c.anchor_text,
+        "status": c.status,
+        "created_at": c.created_at.isoformat(),
+    } for c in comments]
+
+
+@app.post("/branches/{branch_id}/comments")
+def add_branch_comment(
+    branch_id: int,
+    data: CommentCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    branch = db.query(Branch).filter_by(id=branch_id).first()
+    if not branch:
+        raise HTTPException(404, "Branch not found")
+
+    _, access = collaboration_role(branch.case_id, user, db)
+    if access.role not in ("partner", "editor", "reviewer"):
+        raise HTTPException(403, "Your role cannot comment")
+    if not data.body.strip():
+        raise HTTPException(400, "Comment cannot be empty")
+
+    comment = ReviewComment(
+        branch_id=branch_id,
+        user_id=user.id,
+        body=data.body.strip(),
+        anchor_text=data.anchor_text,
+    )
+    db.add(comment)
+    db.commit()
+    db.refresh(comment)
+
+    return {
+        "id": comment.id,
+        "user_id": comment.user_id,
+        "body": comment.body,
+        "anchor_text": comment.anchor_text,
+        "status": comment.status,
+    }
+
+
+@app.post("/branches/{branch_id}/approve")
+def approve_branch(
+    branch_id: int,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    branch = db.query(Branch).filter_by(id=branch_id).first()
+    if not branch:
+        raise HTTPException(404, "Branch not found")
+
+    _, access = collaboration_role(branch.case_id, user, db)
+    if access.role != "partner":
+        raise HTTPException(403, "Only a partner can approve a branch")
+
+    approval = BranchApproval(
+        branch_id=branch.id,
+        user_id=user.id,
+        approved_version=branch.version,
+    )
+    db.add(approval)
+    db.commit()
+    db.refresh(approval)
+
+    return {
+        "status": "approved",
+        "branch_id": branch.id,
+        "approved_version": branch.version,
+        "approval_id": approval.id,
+    }
+
+
+@app.get("/branches/{branch_id}/approval")
+def get_branch_approval(
+    branch_id: int,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    branch = db.query(Branch).filter_by(id=branch_id).first()
+    if not branch:
+        raise HTTPException(404, "Branch not found")
+    require_case_access(branch.case_id, user, db)
+
+    approval = db.query(BranchApproval).filter_by(
+        branch_id=branch_id
+    ).order_by(BranchApproval.id.desc()).first()
+
+    if not approval:
+        return {"status": "not_approved"}
+
+    if approval.approved_version != branch.version:
+        return {
+            "status": "stale",
+            "approved_version": approval.approved_version,
+            "current_version": branch.version,
+        }
+
+    return {
+        "status": "approved",
+        "approved_version": approval.approved_version,
+        "current_version": branch.version,
+    }
+
+
+# --- Safe branch merge engine ---
+
+class MergeRecord(Base):
+    __tablename__ = "merge_records"
+
+    id = Column(Integer, primary_key=True)
+    branch_id = Column(Integer, ForeignKey("branches.id"), nullable=False)
+    branch_version = Column(Integer, nullable=False)
+    draft_version_after = Column(Integer, nullable=False)
+    merged_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+Base.metadata.create_all(engine)
+
+
+class MergeRequest(BaseModel):
+    expected_draft_version: int
+    expected_branch_version: int
+
+
+@app.get("/branches/{branch_id}/merge-preview")
+def merge_preview(
+    branch_id: int,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    branch = db.query(Branch).filter_by(id=branch_id).first()
+    if not branch:
+        raise HTTPException(404, "Branch not found")
+
+    _, access = require_case_access(branch.case_id, user, db)
+    draft = db.query(Draft).filter_by(id=branch.draft_id).first()
+
+    if not draft:
+        raise HTTPException(404, "Parent draft not found")
+
+    approval = db.query(BranchApproval).filter_by(
+        branch_id=branch.id
+    ).order_by(BranchApproval.id.desc()).first()
+
+    approved = bool(
+        approval and approval.approved_version == branch.version
+    )
+
+    already_merged = db.query(MergeRecord).filter_by(
+        branch_id=branch.id,
+        branch_version=branch.version,
+    ).first()
+
+    conflict = draft.version != branch.base_version
+
+    return {
+        "branch_id": branch.id,
+        "draft_id": draft.id,
+        "branch_name": branch.name,
+        "draft_title": draft.title,
+        "draft_content": draft.content,
+        "branch_content": branch.content,
+        "draft_version": draft.version,
+        "branch_version": branch.version,
+        "base_version": branch.base_version,
+        "has_conflict": conflict,
+        "approved": approved,
+        "already_merged": already_merged is not None,
+        "can_merge": (
+            access.role == "partner"
+            and approved
+            and not conflict
+            and already_merged is None
+        ),
+    }
+
+
+@app.post("/branches/{branch_id}/merge")
+def merge_branch(
+    branch_id: int,
+    data: MergeRequest,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    branch = db.query(Branch).filter_by(id=branch_id).first()
+    if not branch:
+        raise HTTPException(404, "Branch not found")
+
+    _, access = require_case_access(branch.case_id, user, db)
+
+    if access.role != "partner":
+        raise HTTPException(403, "Only a partner can merge a branch")
+
+    # An identical retry must never apply the same merge twice.
+    previous = db.query(MergeRecord).filter_by(
+        branch_id=branch.id,
+        branch_version=data.expected_branch_version,
+    ).first()
+
+    if previous:
+        return {
+            "status": "already_merged",
+            "branch_id": branch.id,
+            "draft_version": previous.draft_version_after,
+        }
+
+    draft = db.query(Draft).filter_by(id=branch.draft_id).first()
+    if not draft:
+        raise HTTPException(404, "Parent draft not found")
+
+    if branch.version != data.expected_branch_version:
+        raise HTTPException(409, {
+            "message": "Branch changed after merge preview.",
+            "current_branch_version": branch.version,
+        })
+
+    if draft.version != data.expected_draft_version:
+        raise HTTPException(409, {
+            "message": "Draft changed after merge preview.",
+            "current_draft_version": draft.version,
+        })
+
+    if draft.version != branch.base_version:
+        raise HTTPException(409, {
+            "message": "Merge conflict: parent draft has changed since this branch was created.",
+            "base_version": branch.base_version,
+            "current_draft_version": draft.version,
+        })
+
+    approval = db.query(BranchApproval).filter_by(
+        branch_id=branch.id
+    ).order_by(BranchApproval.id.desc()).first()
+
+    if not approval or approval.approved_version != branch.version:
+        raise HTTPException(409, "Branch needs fresh partner approval before merging")
+
+    # Atomic compare-and-swap: update only if the draft still has
+    # the exact version checked above.
+    updated = db.query(Draft).filter(
+        Draft.id == draft.id,
+        Draft.version == data.expected_draft_version,
+    ).update({
+        Draft.content: branch.content,
+        Draft.version: Draft.version + 1,
+        Draft.updated_by: user.id,
+        Draft.updated_at: datetime.now(timezone.utc),
+    }, synchronize_session=False)
+
+    if updated != 1:
+        db.rollback()
+        raise HTTPException(409, "Draft changed during merge. Refresh and preview again.")
+
+    new_version = data.expected_draft_version + 1
+
+    db.add(MergeRecord(
+        branch_id=branch.id,
+        branch_version=branch.version,
+        draft_version_after=new_version,
+        merged_by=user.id,
+    ))
+
+    db.add(Activity(
+        case_id=branch.case_id,
+        user_id=user.id,
+        action="branch_merged",
+        details=f"Branch {branch.id} merged into draft {draft.id} at version {new_version}",
+    ))
+
+    db.commit()
+
+    return {
+        "status": "merged",
+        "branch_id": branch.id,
+        "draft_id": draft.id,
+        "draft_version": new_version,
+        "merged_branch_version": branch.version,
+    }
+
+
+@app.get("/cases/{case_id}/team")
+def get_case_team(
+    case_id: int,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_case_access(case_id, user, db)
+
+    accesses = db.query(CaseAccess).filter_by(case_id=case_id).all()
+    team = []
+
+    for access in accesses:
+        member = db.query(User).filter_by(id=access.user_id).first()
+        if member:
+            team.append({
+                "id": member.id,
+                "name": member.name,
+                "email": member.email,
+                "role": access.role,
+            })
+
+    return team
