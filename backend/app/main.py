@@ -4,6 +4,8 @@ import hashlib
 import hmac
 import secrets
 import base64
+import difflib
+import json
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -1335,12 +1337,146 @@ class MergeRecord(Base):
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
+class MultiMerge(Base):
+    __tablename__ = "multi_merges"
+    id = Column(Integer, primary_key=True)
+    case_id = Column(Integer, ForeignKey("cases.id"), nullable=False)
+    draft_id = Column(Integer, ForeignKey("drafts.id"), nullable=False)
+    left_branch_id = Column(Integer, ForeignKey("branches.id"), nullable=False)
+    right_branch_id = Column(Integer, ForeignKey("branches.id"), nullable=False)
+    left_version = Column(Integer, nullable=False)
+    right_version = Column(Integer, nullable=False)
+    base_version = Column(Integer, nullable=False)
+    draft_version = Column(Integer, nullable=False)
+    base_content = Column(Text, nullable=False)
+    left_content = Column(Text, nullable=False)
+    right_content = Column(Text, nullable=False)
+    combined_content = Column(Text, nullable=False)
+    conflicts_json = Column(Text, nullable=False, default="[]")
+    content_sha256 = Column(String(64), nullable=False)
+    revision = Column(Integer, nullable=False, default=1)
+    status = Column(String, nullable=False, default="needs_resolution")
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class MultiMergeApproval(Base):
+    __tablename__ = "multi_merge_approvals"
+    id = Column(Integer, primary_key=True)
+    merge_id = Column(Integer, ForeignKey("multi_merges.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    left_version = Column(Integer, nullable=False)
+    right_version = Column(Integer, nullable=False)
+    content_sha256 = Column(String(64), nullable=False)
+    approved_content = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class MultiMergeRecord(Base):
+    __tablename__ = "multi_merge_records"
+    id = Column(Integer, primary_key=True)
+    merge_id = Column(Integer, ForeignKey("multi_merges.id"), unique=True, nullable=False)
+    draft_version_after = Column(Integer, nullable=False)
+    merged_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    content_sha256 = Column(String(64), nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
 Base.metadata.create_all(engine)
 
 
 class MergeRequest(BaseModel):
     expected_draft_version: int
     expected_branch_version: int
+
+
+class MultiMergeCreate(BaseModel):
+    left_branch_id: int
+    right_branch_id: int
+
+
+class MultiMergeResolve(BaseModel):
+    expected_revision: int
+    combined_content: str
+
+
+def _line_edits(base_text, changed_text):
+    base = base_text.splitlines(keepends=True)
+    changed = changed_text.splitlines(keepends=True)
+    matcher = difflib.SequenceMatcher(a=base, b=changed, autojunk=False)
+    return base, [
+        (i1, i2, changed[j1:j2])
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes() if tag != "equal"
+    ]
+
+
+def _edits_overlap(left, right):
+    a1, a2, _ = left
+    b1, b2, _ = right
+    if a1 == a2 and b1 == b2:
+        return a1 == b1
+    if a1 == a2:
+        return b1 <= a1 < b2
+    if b1 == b2:
+        return a1 <= b1 < a2
+    return max(a1, b1) < min(a2, b2)
+
+
+def three_way_text_merge(base_text, left_text, right_text, left_name, right_name):
+    base, left_edits = _line_edits(base_text, left_text)
+    _, right_edits = _line_edits(base_text, right_text)
+    edits = []
+    conflicts = []
+    used_right = set()
+    for left in left_edits:
+        overlaps = [(index, right) for index, right in enumerate(right_edits)
+                    if index not in used_right and _edits_overlap(left, right)]
+        if not overlaps:
+            edits.append(left)
+            continue
+        if len(overlaps) == 1 and left[:2] == overlaps[0][1][:2] and left[2] == overlaps[0][1][2]:
+            used_right.add(overlaps[0][0])
+            edits.append(left)
+            continue
+        first_start = min([left[0], *[right[0] for _, right in overlaps]])
+        final_end = max([left[1], *[right[1] for _, right in overlaps]])
+        base_section = "".join(base[first_start:final_end])
+        left_section = "".join(left[2])
+        right_section = "".join("".join(part[2]) for _, part in overlaps)
+        marker = (f"<<<<<<< {left_name}\n{left_section}=======\n"
+                  f"{right_section}>>>>>>> {right_name}\n")
+        edits.append((first_start, final_end, [marker]))
+        conflicts.append({"line_start": first_start + 1, "base": base_section,
+                          "left": left_section, "right": right_section})
+        for index, _ in overlaps:
+            used_right.add(index)
+    edits.extend(edit for index, edit in enumerate(right_edits) if index not in used_right)
+    edits.sort(key=lambda edit: (edit[0], edit[1]))
+    output = []
+    cursor = 0
+    for start, end, replacement in edits:
+        if start < cursor:
+            continue
+        output.extend(base[cursor:start])
+        output.extend(replacement)
+        cursor = end
+    output.extend(base[cursor:])
+    return "".join(output), conflicts
+
+
+def serialize_multi_merge(record):
+    return {
+        "id": record.id, "case_id": record.case_id, "draft_id": record.draft_id,
+        "left_branch_id": record.left_branch_id, "right_branch_id": record.right_branch_id,
+        "left_version": record.left_version, "right_version": record.right_version,
+        "base_version": record.base_version, "draft_version": record.draft_version,
+        "base_content": record.base_content, "left_content": record.left_content,
+        "right_content": record.right_content, "combined_content": record.combined_content,
+        "conflicts": json.loads(record.conflicts_json),
+        "content_sha256": record.content_sha256, "revision": record.revision,
+        "status": record.status,
+    }
 
 
 @app.get("/branches/{branch_id}/merge-preview")
@@ -1632,3 +1768,151 @@ def revoke_case_access(case_id: int, user_id: int,
                     details="Matter access revoked"))
     db.commit()
     return {"revoked": True, "case_id": case_id, "user_id": user_id}
+
+
+@app.post("/cases/{case_id}/multi-merges")
+def create_multi_merge(case_id: int, data: MultiMergeCreate,
+                       user: User = Depends(current_user),
+                       db: Session = Depends(get_db)):
+    require_case_access(case_id, user, db, write=True)
+    if data.left_branch_id == data.right_branch_id:
+        raise HTTPException(400, "Choose two different branches")
+    left = db.query(Branch).filter_by(id=data.left_branch_id, case_id=case_id).first()
+    right = db.query(Branch).filter_by(id=data.right_branch_id, case_id=case_id).first()
+    if not left or not right:
+        raise HTTPException(404, "Branch not found")
+    if left.draft_id != right.draft_id or left.base_version != right.base_version:
+        raise HTTPException(409, "Branches must share the same parent draft and base version")
+    left_base = db.query(BranchRevision).filter_by(branch_id=left.id, version=1).first()
+    right_base = db.query(BranchRevision).filter_by(branch_id=right.id, version=1).first()
+    if not left_base or not right_base or left_base.content != right_base.content:
+        raise HTTPException(409, "A shared immutable base version is unavailable")
+    draft = db.query(Draft).filter_by(id=left.draft_id).first()
+    combined, conflicts = three_way_text_merge(
+        left_base.content, left.content, right.content, left.name, right.name
+    )
+    record = MultiMerge(
+        case_id=case_id, draft_id=draft.id, left_branch_id=left.id,
+        right_branch_id=right.id, left_version=left.version, right_version=right.version,
+        base_version=left.base_version, draft_version=draft.version,
+        base_content=left_base.content, left_content=left.content,
+        right_content=right.content, combined_content=combined,
+        conflicts_json=json.dumps(conflicts),
+        content_sha256=hashlib.sha256(combined.encode()).hexdigest(),
+        status="needs_resolution" if conflicts else "ready_for_approval",
+        created_by=user.id,
+    )
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+    return serialize_multi_merge(record)
+
+
+@app.get("/multi-merges/{merge_id}")
+def get_multi_merge(merge_id: int, user: User = Depends(current_user),
+                    db: Session = Depends(get_db)):
+    record = db.query(MultiMerge).filter_by(id=merge_id).first()
+    if not record:
+        raise HTTPException(404, "Merge preview not found")
+    require_case_access(record.case_id, user, db)
+    return serialize_multi_merge(record)
+
+
+@app.put("/multi-merges/{merge_id}/resolve")
+def resolve_multi_merge(merge_id: int, data: MultiMergeResolve,
+                        user: User = Depends(current_user),
+                        db: Session = Depends(get_db)):
+    record = db.query(MultiMerge).filter_by(id=merge_id).first()
+    if not record:
+        raise HTTPException(404, "Merge preview not found")
+    require_case_access(record.case_id, user, db, write=True)
+    if record.status == "merged":
+        raise HTTPException(409, "A completed merge cannot be changed")
+    if record.revision != data.expected_revision:
+        raise HTTPException(409, {"message": "Merge preview changed.", "current_revision": record.revision,
+                                  "combined_content": record.combined_content})
+    if "<<<<<<< " in data.combined_content or "=======" in data.combined_content or ">>>>>>> " in data.combined_content:
+        raise HTTPException(400, "Remove every conflict marker before approval")
+    record.combined_content = data.combined_content
+    record.conflicts_json = "[]"
+    record.content_sha256 = hashlib.sha256(data.combined_content.encode()).hexdigest()
+    record.revision += 1
+    record.status = "ready_for_approval"
+    record.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(record)
+    return serialize_multi_merge(record)
+
+
+@app.post("/multi-merges/{merge_id}/approve")
+def approve_multi_merge(merge_id: int, user: User = Depends(current_user),
+                        db: Session = Depends(get_db)):
+    record = db.query(MultiMerge).filter_by(id=merge_id).first()
+    if not record:
+        raise HTTPException(404, "Merge preview not found")
+    _, access = require_case_access(record.case_id, user, db)
+    if access.role != "partner":
+        raise HTTPException(403, "Only a partner can approve a combined merge")
+    left = db.query(Branch).filter_by(id=record.left_branch_id).first()
+    right = db.query(Branch).filter_by(id=record.right_branch_id).first()
+    draft = db.query(Draft).filter_by(id=record.draft_id).first()
+    if (record.status != "ready_for_approval" or left.version != record.left_version
+            or right.version != record.right_version or draft.version != record.draft_version):
+        raise HTTPException(409, "Branches or parent draft changed; create a fresh merge preview")
+    current_hash = hashlib.sha256(record.combined_content.encode()).hexdigest()
+    approval = MultiMergeApproval(
+        merge_id=record.id, user_id=user.id,
+        left_version=record.left_version, right_version=record.right_version,
+        content_sha256=current_hash, approved_content=record.combined_content,
+    )
+    db.add(approval)
+    db.commit()
+    db.refresh(approval)
+    return {"status": "approved", "approval_id": approval.id,
+            "left_version": approval.left_version, "right_version": approval.right_version,
+            "content_sha256": approval.content_sha256}
+
+
+@app.post("/multi-merges/{merge_id}/merge")
+def merge_multi_branch(merge_id: int, user: User = Depends(current_user),
+                       db: Session = Depends(get_db)):
+    record = db.query(MultiMerge).filter_by(id=merge_id).first()
+    if not record:
+        raise HTTPException(404, "Merge preview not found")
+    _, access = require_case_access(record.case_id, user, db)
+    if access.role != "partner":
+        raise HTTPException(403, "Only a partner can merge branches")
+    previous = db.query(MultiMergeRecord).filter_by(merge_id=merge_id).first()
+    if previous:
+        return {"status": "already_merged", "draft_version": previous.draft_version_after}
+    left = db.query(Branch).filter_by(id=record.left_branch_id).first()
+    right = db.query(Branch).filter_by(id=record.right_branch_id).first()
+    draft = db.query(Draft).filter_by(id=record.draft_id).first()
+    if (record.status != "ready_for_approval" or left.version != record.left_version
+            or right.version != record.right_version or draft.version != record.draft_version):
+        raise HTTPException(409, "Branches or parent draft changed after preview")
+    expected_hash = hashlib.sha256(record.combined_content.encode()).hexdigest()
+    approval = db.query(MultiMergeApproval).filter_by(merge_id=merge_id).order_by(
+        MultiMergeApproval.id.desc()
+    ).first()
+    if (not approval or approval.left_version != left.version
+            or approval.right_version != right.version
+            or approval.content_sha256 != expected_hash
+            or approval.approved_content != record.combined_content):
+        raise HTTPException(409, "Combined wording needs current partner approval")
+    result = db.execute(update(Draft).where(
+        Draft.id == draft.id, Draft.version == record.draft_version
+    ).values(content=record.combined_content, version=Draft.version + 1,
+             updated_by=user.id, updated_at=datetime.now(timezone.utc)))
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(409, "Parent draft changed during merge")
+    merged_version = record.draft_version + 1
+    db.add(MultiMergeRecord(merge_id=record.id, draft_version_after=merged_version,
+                            merged_by=user.id, content_sha256=expected_hash))
+    record.status = "merged"
+    db.add(Activity(case_id=record.case_id, user_id=user.id, action="multi_branch_merged",
+                    details=f"Branches {left.id} and {right.id} merged into draft {draft.id} v{merged_version}"))
+    db.commit()
+    return {"status": "merged", "draft_id": draft.id, "draft_version": merged_version,
+            "content_sha256": expected_hash}

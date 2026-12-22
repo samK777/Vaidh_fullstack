@@ -33,6 +33,10 @@ type Branch = {
   base_version: number; draft_id: number;
 };
 type BranchVersion = { id: number; version: number; parent_version: number; author_id: number; change_note: string; created_at: string; content: string };
+type MultiMergePreview = { id: number; left_branch_id: number; right_branch_id: number;
+  left_version: number; right_version: number; base_version: number; draft_version: number;
+  combined_content: string; conflicts: Array<{ line_start: number; base: string; left: string; right: string }>;
+  content_sha256: string; revision: number; status: string };
 type Comment = {
   id: number; body: string; anchor_text: string;
   user_id: number; status: string;
@@ -87,6 +91,10 @@ export default function Home() {
   const [branches, setBranches] = useState<Branch[]>([]);
   const [branch, setBranch] = useState<Branch | null>(null);
   const [branchVersions, setBranchVersions] = useState<BranchVersion[]>([]);
+  const [mergeBranchId, setMergeBranchId] = useState("");
+  const [multiMerge, setMultiMerge] = useState<MultiMergePreview | null>(null);
+  const [multiMergeContent, setMultiMergeContent] = useState("");
+  const [multiMergeApproved, setMultiMergeApproved] = useState(false);
   const [branchContent, setBranchContent] = useState("");
   const [branchSaveId, setBranchSaveId] = useState("");
   const [comments, setComments] = useState<Comment[]>([]);
@@ -360,6 +368,71 @@ export default function Home() {
       setNotice(`Restored wording as a new version after v${branch.version}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not restore version.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function createMultiMerge() {
+    if (!branch || !mergeBranchId || !selected) return;
+    setBusy(true);
+    try {
+      const response = await request(`/cases/${selected.id}/multi-merges`, token, {
+        method: "POST", body: JSON.stringify({ left_branch_id: branch.id, right_branch_id: Number(mergeBranchId) }),
+      });
+      const data: MultiMergePreview = await response.json();
+      setMultiMerge(data);
+      setMultiMergeContent(data.combined_content);
+      setMultiMergeApproved(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not compare branches.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveMultiMergeResolution() {
+    if (!multiMerge) return;
+    setBusy(true);
+    try {
+      const response = await request(`/multi-merges/${multiMerge.id}/resolve`, token, {
+        method: "PUT", body: JSON.stringify({ expected_revision: multiMerge.revision, combined_content: multiMergeContent }),
+      });
+      const data: MultiMergePreview = await response.json();
+      setMultiMerge(data);
+      setMultiMergeContent(data.combined_content);
+      setMultiMergeApproved(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save merge resolution.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function approveMultiMerge() {
+    if (!multiMerge) return;
+    setBusy(true);
+    try {
+      await request(`/multi-merges/${multiMerge.id}/approve`, token, { method: "POST" });
+      setMultiMergeApproved(true);
+      setNotice("Partner approved these branch versions and the exact combined text hash.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not approve combined text.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function mergeMultiBranches() {
+    if (!multiMerge) return;
+    setBusy(true);
+    try {
+      const response = await request(`/multi-merges/${multiMerge.id}/merge`, token, { method: "POST" });
+      const data = await response.json();
+      setNotice(`Combined branches merged into draft v${data.draft_version}.`);
+      await loadDrafts(selected!.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not merge branches.");
     } finally {
       setBusy(false);
     }
@@ -929,6 +1002,28 @@ export default function Home() {
                     <span>v{b.version} · Base v{b.base_version}</span>
                   </button>
                 )}
+              {branches.filter(b => b.draft_id === draft.id && b.id !== branch?.id).length > 0 && <div style={{ display: "flex", gap: 10, marginTop: 12, flexWrap: "wrap" }}>
+                <select style={{ ...field, maxWidth: 300 }} value={mergeBranchId} onChange={e => setMergeBranchId(e.target.value)}>
+                  <option value="">Compare with another branch</option>
+                  {branches.filter(b => b.draft_id === draft.id && b.id !== branch?.id).map(b => <option key={b.id} value={b.id}>{b.name} · v{b.version}</option>)}
+                </select>
+                <button style={mutedAction} disabled={busy || !mergeBranchId} onClick={createMultiMerge}>Compare three-way merge</button>
+              </div>}
+              {multiMerge && <div style={{ marginTop: 18, padding: 14, background: "#f8f6fa", borderRadius: 10 }}>
+                <h3>Three-way merge · branches {multiMerge.left_branch_id} v{multiMerge.left_version} and {multiMerge.right_branch_id} v{multiMerge.right_version}</h3>
+                <p>Shared base v{multiMerge.base_version} · Parent draft v{multiMerge.draft_version} · Status: <strong>{multiMerge.status}</strong></p>
+                {multiMerge.conflicts.map((conflict, index) => <div key={index} style={{ padding: 10, border: "1px solid #d7a9ad", borderRadius: 8, marginBottom: 10 }}>
+                  <strong>Conflict near line {conflict.line_start}</strong>
+                  <p>Base: <code>{conflict.base}</code></p><p>First branch: <code>{conflict.left}</code></p><p>Second branch: <code>{conflict.right}</code></p>
+                </div>)}
+                <label>Combined text. Resolve all visible conflict markers before approval.</label>
+                <textarea style={{ ...field, minHeight: 170, marginTop: 5 }} value={multiMergeContent} onChange={e => setMultiMergeContent(e.target.value)} readOnly={!canEdit} />
+                {canEdit && <button style={mutedAction} disabled={busy} onClick={saveMultiMergeResolution}>Save combined text</button>}
+                {multiMergeContent !== multiMerge.combined_content && <p role="status">Unsaved merge text. Save it before partner approval.</p>}
+                <p>Approved text SHA-256: <code>{multiMerge.content_sha256}</code></p>
+                {partner && multiMerge.status === "ready_for_approval" && <button style={mutedAction} disabled={busy || multiMergeContent !== multiMerge.combined_content} onClick={approveMultiMerge}>Partner approve exact merge</button>}
+                {partner && multiMergeApproved && <button style={action} disabled={busy} onClick={mergeMultiBranches}>Merge both branches into draft</button>}
+              </div>}
             </div>}
 
             {branch && draft?.id === branch.draft_id && <div style={panel}>

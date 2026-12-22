@@ -35,3 +35,7 @@ def test_invites_and_revocation_checks():
 
 def test_immutable_branch_revision_checks():
     run_check("branch_revision_checks.py")
+
+
+def test_three_way_merge_checks():
+    run_check("multi_merge_checks.py")

@@ -104,6 +104,13 @@ make it stale. The current merge updates the parent draft with a version
 compare-and-swap and writes its merge record in the same database transaction.
 SQLite does not use `FOR UPDATE` for this guarantee.
 
+For two branches from one base, the three-way merge preview compares each
+branch with its shared version 1 snapshot. Non-overlapping line edits combine;
+overlapping changes display conflict markers and both proposals. A lawyer saves
+resolved combined text, then a partner approves its exact hash and both branch
+versions. Merge uses a parent-draft compare-and-swap; its merge record and draft
+change commit together. Repeated merge requests return the existing result.
+
 ## Prototype limits
 
 This is an educational local prototype, not production legal software. Password
