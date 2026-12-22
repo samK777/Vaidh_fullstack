@@ -40,6 +40,12 @@ and stored encrypted under `backend/storage/`. Agreement source revision 1 and
 revision 2 are separate records; revision 2 points to revision 1 as its
 predecessor.
 
+The Sahyadri matter includes an evidence review for effective date, liability
+cap, and notice period. Each value points to a specific imported source ID,
+revision, document, and clause/page reference. The review keeps the v1 agreement
+citations when v2 is imported and marks v1 as an older version. Lawyer
+corrections are appended separately and do not grant partner approval.
+
 To intentionally rebuild a local database, run `python seed.py --reset`. This
 backs up an existing SQLite database beside the database file with the suffix
 `.pre-seed-backup`, clears application tables and encrypted uploads, then seeds

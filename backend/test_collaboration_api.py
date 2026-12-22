@@ -19,3 +19,7 @@ def test_collaboration_api_checks():
 
 def test_merge_engine_checks():
     run_check("merge_engine_checks.py")
+
+
+def test_evidence_review_checks():
+    run_check("evidence_review_checks.py")

@@ -5,7 +5,7 @@ import {
   ArrowRight, BriefcaseBusiness, FileText, FolderOpen, LayoutDashboard,
   LogOut, Search, ShieldCheck, Upload, Download, Users, Clock3,
   LockKeyhole, Plus, GitBranch, MessageSquare, CheckCircle2, GitMerge,
-  RefreshCw, Save, Eye
+  Save, Eye
 } from "lucide-react";
 
 const API = "/backend";
@@ -17,7 +17,14 @@ type Matter = {
 };
 type DocumentItem = {
   id: number; filename: string; original_name?: string;
+  source?: { source_id: string; source_revision: number; sha256: string; replaces_source_revision?: number | null } | null;
 };
+type EvidenceReview = { matter_id: string | null; fields: Array<{
+  key: string; label: string; sources: Array<{ source_id: string; source_revision: number;
+    reference: string; value: string; status: string; document_id: number | null; filename?: string }>;
+  corrections: Array<{ id: number; value: string; note: string; label: string }>;
+  current_correction: { value: string; note: string; label: string } | null;
+}> };
 type Draft = {
   id: number; title: string; content?: string; version: number;
 };
@@ -72,6 +79,7 @@ export default function Home() {
   const [activeView, setActiveView] = useState("overview");
   const [team, setTeam] = useState<Array<{id:number; name:string; email:string; role:string}>>([]);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [evidenceReview, setEvidenceReview] = useState<EvidenceReview | null>(null);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [draftContent, setDraftContent] = useState("");
@@ -132,10 +140,10 @@ export default function Home() {
   useEffect(() => {
     const saved = sessionStorage.getItem("vaidh_token");
     if (!saved) return;
-    setToken(saved);
     request("/auth/me", saved)
       .then(r => r.json())
       .then(async data => {
+        setToken(saved);
         setUser(data.user || data);
         await loadMatters(saved);
       })
@@ -176,6 +184,8 @@ export default function Home() {
       const response = await request(`/cases/${matter.id}/documents`, token);
       const data = await response.json();
       setDocuments(Array.isArray(data) ? data : data.documents || []);
+      const evidenceResponse = await request(`/cases/${matter.id}/evidence-review`, token);
+      setEvidenceReview(await evidenceResponse.json());
       await loadDrafts(matter.id);
       await loadBranches(matter.id);
       const teamResponse = await request(`/cases/${matter.id}/team`, token);
@@ -425,6 +435,26 @@ export default function Home() {
     }
   }
 
+  async function saveEvidenceCorrection(fieldKey: string, label: string) {
+    if (!selected || !canEdit) return;
+    const value = window.prompt(`Lawyer correction for ${label}:`);
+    if (!value?.trim()) return;
+    const note = window.prompt("Correction note (optional):") || "";
+    setBusy(true);
+    try {
+      await request(`/cases/${selected.id}/evidence-corrections`, token, {
+        method: "POST", body: JSON.stringify({ field_key: fieldKey, value, note }),
+      });
+      const response = await request(`/cases/${selected.id}/evidence-review`, token);
+      setEvidenceReview(await response.json());
+      setNotice("Lawyer correction saved. Partner approval is still separate.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save correction.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function navigate(view: string) {
     setError("");
     setNotice("");
@@ -614,6 +644,29 @@ export default function Home() {
               <div><span className="eyebrow">MATTER OVERVIEW</span><h2>{selected.name}</h2><p>{selected.description || selected.client_name || "Shared matter workspace"}</p></div>
               <span className="access-pill"><ShieldCheck size={14} /> {selected.role} access</span>
             </div>
+
+            {evidenceReview?.matter_id === "A-ACQ-001" && <div style={panel}>
+              <div className="section-heading">
+                <div><span className="eyebrow">SOURCE REVIEW</span><h2>Evidence-linked terms</h2></div>
+                <span className="access-pill">Corrections do not approve a draft</span>
+              </div>
+              <div style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
+                  <thead><tr><th style={{ padding: 9 }}>Term</th><th style={{ padding: 9 }}>Source evidence</th><th style={{ padding: 9 }}>Lawyer correction</th><th style={{ padding: 9 }}>Action</th></tr></thead>
+                  <tbody>{evidenceReview.fields.map(item => <tr key={item.key} style={{ borderTop: "1px solid #eeeaf4", verticalAlign: "top" }}>
+                    <th style={{ padding: 10 }}>{item.label}</th>
+                    <td style={{ padding: 10 }}>{item.sources.map((source, index) => <div key={`${source.source_id}-${source.source_revision}-${index}`} style={{ marginBottom: 8 }}>
+                      <strong>{source.value}</strong><small style={{ display: "block", color: "#77718a" }}>
+                        {source.status === "available" ? <>{source.filename} · {source.reference} · Source v{source.source_revision}{item.sources.some(other => other.source_id === source.source_id && other.source_revision > source.source_revision) ? " · Older version" : ""}</> : <>Source unavailable · {source.reference} · Source v{source.source_revision}</>}
+                        {source.document_id && <button className="icon-button" onClick={() => { const doc = documents.find(d => d.id === source.document_id); if (doc) void downloadFile(doc); }}>Open source</button>}
+                      </small>
+                    </div>)}</td>
+                    <td style={{ padding: 10 }}>{item.corrections.length ? item.corrections.map(c => <p key={c.id}><strong>{c.label}: {c.value}</strong>{c.note && <small style={{ display: "block" }}>{c.note}</small>}</p>) : <span className="muted">None entered</span>}</td>
+                    <td style={{ padding: 10 }}><button style={mutedAction} disabled={!canEdit || busy} onClick={() => saveEvidenceCorrection(item.key, item.label)}>Add correction</button></td>
+                  </tr>)}</tbody>
+                </table>
+              </div>
+            </div>}
 
             <div style={panel}>
               <div className="section-heading document-heading">

@@ -104,6 +104,17 @@ class SourceDocument(Base):
     imported_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
 
 
+class EvidenceCorrection(Base):
+    __tablename__ = "evidence_corrections"
+    id = Column(Integer, primary_key=True)
+    case_id = Column(Integer, ForeignKey("cases.id"), nullable=False)
+    field_key = Column(String, nullable=False)
+    value = Column(String, nullable=False)
+    note = Column(Text, default="")
+    entered_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
 class Activity(Base):
     __tablename__ = "activities"
     id = Column(Integer, primary_key=True)
@@ -289,6 +300,12 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class EvidenceCorrectionRequest(BaseModel):
+    field_key: str
+    value: str
+    note: str = ""
+
+
 class AIRequest(BaseModel):
     selected_text: str
     instruction: str = "Improve clarity and professionalism"
@@ -371,6 +388,99 @@ def list_documents(case_id: int, user: User = Depends(current_user),
             "imported_at": source_rows[d.id].imported_at.isoformat(),
         } if d.id in source_rows else None)
     } for d in docs]
+
+
+@app.get("/cases/{case_id}/evidence-review")
+def evidence_review(case_id: int, user: User = Depends(current_user),
+                    db: Session = Depends(get_db)):
+    require_case_access(case_id, user, db)
+    matter_ids = {"Sahyadri": "A-ACQ-001"}
+    case = db.query(Case).filter_by(id=case_id).first()
+    matter_id = next((value for hint, value in matter_ids.items() if hint in case.name), None)
+    if matter_id is None:
+        return {"matter_id": None, "fields": []}
+
+    sources = db.query(SourceDocument, Document).join(
+        Document, SourceDocument.document_id == Document.id
+    ).filter(SourceDocument.matter_id == matter_id).all()
+    by_revision = {
+        (source.source_id, source.source_revision): (source, document)
+        for source, document in sources
+    }
+    citations = {
+        "effective_date": [
+            ("SRC-AGREEMENT", 1, "Agreement v1, clause 1 (paragraph 5)", "15 June 2027"),
+            ("SRC-TERMS", 1, "Commercial terms, page 1, proposed effective date", "1 July 2027 (proposed)"),
+            ("SRC-AGREEMENT", 2, "Agreement v2, clause 1 (paragraph 5)", "1 July 2027"),
+        ],
+        "liability_cap": [
+            ("SRC-AGREEMENT", 1, "Agreement v1, clause 2 (paragraph 7)", "INR 3,000,000"),
+            ("SRC-TERMS", 1, "Commercial terms, page 1, proposed liability cap", "INR 5,000,000 (proposed)"),
+            ("SRC-AGREEMENT", 2, "Agreement v2, clause 3 (paragraph 9)", "INR 4,000,000"),
+        ],
+        "notice_period": [
+            ("SRC-DILIGENCE", 1, "Due diligence note, page 1, finding 3", "No notice-period clause in agreement v1"),
+            ("SRC-TERMS", 1, "Commercial terms, page 1, notice period", "Unknown; none agreed"),
+            ("SRC-CLIENT-NOTE", 1, "Bilingual client note, paragraph 5", "Undecided"),
+            ("SRC-AGREEMENT", 2, "Agreement v2, clause 4 (paragraph 11)", "30 calendar days"),
+        ],
+    }
+    corrections = db.query(EvidenceCorrection).filter_by(case_id=case_id).order_by(
+        EvidenceCorrection.created_at, EvidenceCorrection.id
+    ).all()
+    correction_by_field = {}
+    for correction in corrections:
+        correction_by_field.setdefault(correction.field_key, []).append({
+            "id": correction.id, "value": correction.value, "note": correction.note,
+            "entered_by": correction.entered_by,
+            "created_at": correction.created_at.isoformat(),
+            "label": "Lawyer correction",
+        })
+    fields = []
+    labels = {"effective_date": "Effective date", "liability_cap": "Liability cap", "notice_period": "Notice period"}
+    for key, references in citations.items():
+        evidence = []
+        for source_id, revision, reference, value in references:
+            pair = by_revision.get((source_id, revision))
+            if not pair:
+                evidence.append({"source_id": source_id, "source_revision": revision,
+                                 "reference": reference, "value": value,
+                                 "status": "Source unavailable", "document_id": None})
+                continue
+            source, document = pair
+            evidence.append({"source_id": source.source_id,
+                             "source_revision": source.source_revision,
+                             "reference": reference, "value": value,
+                             "status": "available", "document_id": document.id,
+                             "filename": source.original_filename,
+                             "sha256": source.sha256})
+        fields.append({"key": key, "label": labels[key], "sources": evidence,
+                       "corrections": correction_by_field.get(key, []),
+                       "current_correction": (correction_by_field.get(key) or [None])[-1]})
+    return {"matter_id": matter_id, "fields": fields}
+
+
+@app.post("/cases/{case_id}/evidence-corrections")
+def add_evidence_correction(case_id: int, data: EvidenceCorrectionRequest,
+                            user: User = Depends(current_user),
+                            db: Session = Depends(get_db)):
+    require_case_access(case_id, user, db, write=True)
+    allowed = {"effective_date", "liability_cap", "notice_period"}
+    if data.field_key not in allowed or not data.value.strip():
+        raise HTTPException(400, "Choose a review field and enter a correction")
+    correction = EvidenceCorrection(
+        case_id=case_id, field_key=data.field_key, value=data.value.strip(),
+        note=data.note.strip(), entered_by=user.id,
+    )
+    db.add(correction)
+    db.add(Activity(case_id=case_id, user_id=user.id, action="evidence_correction",
+                    details=f"Lawyer correction recorded for {data.field_key}"))
+    db.commit()
+    db.refresh(correction)
+    return {"id": correction.id, "field_key": correction.field_key,
+            "value": correction.value, "note": correction.note,
+            "label": "Lawyer correction", "partner_approval": False,
+            "created_at": correction.created_at.isoformat()}
 
 
 @app.post("/cases/{case_id}/documents")
