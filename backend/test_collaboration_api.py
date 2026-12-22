@@ -23,3 +23,7 @@ def test_merge_engine_checks():
 
 def test_evidence_review_checks():
     run_check("evidence_review_checks.py")
+
+
+def test_ai_rewrite_checks():
+    run_check("ai_rewrite_checks.py")

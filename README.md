@@ -46,6 +46,17 @@ revision, document, and clause/page reference. The review keeps the v1 agreement
 citations when v2 is imported and marks v1 as an older version. Lawyer
 corrections are appended separately and do not grant partner approval.
 
+## AI rewrite demo
+
+Select text in a saved branch, enter an instruction, and request a prepared
+demo suggestion. The request record binds the user, case, branch, selected text,
+branch version, instruction, context, request ID, and attempt number. Normal,
+delayed, and failed replies can be demonstrated without API keys or model
+downloads. Cancelled and superseded attempts cannot be accepted. Accept checks
+current access and branch version, replaces only the selected occurrence, and
+uses a database version compare so one accepted attempt creates at most one
+revision. A stale result is rejected for review.
+
 To intentionally rebuild a local database, run `python seed.py --reset`. This
 backs up an existing SQLite database beside the database file with the suffix
 `.pre-seed-backup`, clears application tables and encrypted uploads, then seeds

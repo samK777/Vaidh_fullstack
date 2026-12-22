@@ -93,6 +93,13 @@ export default function Home() {
   const [draftTitle, setDraftTitle] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [approvalStatus, setApprovalStatus] = useState("");
+  const [selectedText, setSelectedText] = useState("");
+  const [aiInstruction, setAiInstruction] = useState("Make this wording clearer without changing its meaning.");
+  const [aiRequestId, setAiRequestId] = useState("");
+  const [aiAttempt, setAiAttempt] = useState(0);
+  const [aiStatus, setAiStatus] = useState("");
+  const [aiSuggestion, setAiSuggestion] = useState("");
+  const [aiBehavior, setAiBehavior] = useState("normal");
   const [email, setEmail] = useState("maya@vaidh.demo");
   const [password, setPassword] = useState("maya123");
   const [loading, setLoading] = useState(false);
@@ -317,6 +324,74 @@ export default function Home() {
       setNotice(`Branch saved · Version ${data.version}. Previous approval is now stale.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Branch save failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function requestRewrite(retry = false) {
+    if (!branch || !selected || !canEdit || !selectedText.trim()) return;
+    const requestId = retry && aiRequestId ? aiRequestId : crypto.randomUUID();
+    const attemptNumber = retry ? aiAttempt + 1 : 1;
+    setAiRequestId(requestId);
+    setAiAttempt(attemptNumber);
+    setAiSuggestion("");
+    setAiStatus("Requesting suggestion…");
+    setError("");
+    try {
+      const createdResponse = await request("/ai/rewrite", token, {
+        method: "POST",
+        body: JSON.stringify({
+          request_id: requestId, attempt_number: attemptNumber,
+          case_id: selected.id, branch_id: branch.id, branch_version: branch.version,
+          selected_text: selectedText, instruction: aiInstruction,
+          context: branchContent, demo_behavior: aiBehavior,
+        }),
+      });
+      let result = await createdResponse.json();
+      setAiStatus(result.status === "ready" ? "Suggestion ready to review" : result.status === "failed" ? "Suggestion failed" : "Generating suggestion…");
+      while (result.status === "pending") {
+        await new Promise(resolve => window.setTimeout(resolve, 400));
+        const statusResponse = await request(`/ai/rewrite/${requestId}/${attemptNumber}`, token);
+        result = await statusResponse.json();
+        if (result.status === "cancelled") {
+          setAiStatus("Request cancelled");
+          return;
+        }
+      }
+      if (result.status === "ready") {
+        setAiSuggestion(result.suggestion || "");
+        setAiStatus("Suggestion ready to review");
+      } else if (result.status === "failed") {
+        setAiStatus("Suggestion failed. Retry to create a new attempt.");
+      }
+    } catch (err) {
+      setAiStatus("Request failed. Retry to create a new attempt.");
+      setError(err instanceof Error ? err.message : "AI suggestion failed.");
+    }
+  }
+
+  async function cancelRewrite() {
+    if (!aiRequestId || !aiAttempt) return;
+    try {
+      await request(`/ai/rewrite/${aiRequestId}/${aiAttempt}/cancel`, token, { method: "POST" });
+      setAiStatus("Request cancelled");
+      setAiSuggestion("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not cancel request.");
+    }
+  }
+
+  async function acceptRewrite() {
+    if (!aiRequestId || !aiAttempt || !branch) return;
+    setBusy(true);
+    try {
+      await request(`/ai/rewrite/${aiRequestId}/${aiAttempt}/accept`, token, { method: "POST" });
+      await openBranch(branch.id);
+      setAiStatus("Suggestion accepted as one new branch revision");
+      setAiSuggestion("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Suggestion is stale or cannot be applied.");
     } finally {
       setBusy(false);
     }
@@ -750,10 +825,36 @@ export default function Home() {
               </div>
               <textarea style={{ ...field, minHeight: 190, resize: "vertical", lineHeight: 1.65 }}
                 value={branchContent} onChange={e => setBranchContent(e.target.value)}
+                onSelect={e => {
+                  const start = e.currentTarget.selectionStart;
+                  const end = e.currentTarget.selectionEnd;
+                  if (start !== end) setSelectedText(e.currentTarget.value.slice(start, end));
+                }}
                 readOnly={!canEdit} />
               <button style={action} disabled={busy || !canEdit} onClick={saveBranch}>
                 <Save size={16} /> Save branch
               </button>
+
+              <div style={{ borderTop: "1px solid #eee9f1", marginTop: 22, paddingTop: 18 }}>
+                <h3>AI rewrite selected text</h3>
+                <p style={{ color: "#77718a", fontSize: 13 }}>Select text in this branch, save the branch first, then request a demo suggestion.</p>
+                <textarea style={{ ...field, minHeight: 58 }} readOnly value={selectedText} placeholder="Selected text appears here" />
+                <input style={{ ...field, marginTop: 8 }} value={aiInstruction} onChange={e => setAiInstruction(e.target.value)} aria-label="Rewrite instruction" />
+                <label style={{ display: "block", marginTop: 8, fontSize: 13 }}>Demo response timing
+                  <select style={{ ...field, marginTop: 4 }} value={aiBehavior} onChange={e => setAiBehavior(e.target.value)}>
+                    <option value="normal">Normal</option><option value="delayed">Delayed</option><option value="failed">Failed (retry demo)</option>
+                  </select>
+                </label>
+                <button style={mutedAction} disabled={!canEdit || !selectedText.trim() || aiStatus.startsWith("Generating") || busy} onClick={() => requestRewrite(false)}>Request suggestion</button>
+                {aiStatus && <p role="status">{aiStatus}</p>}
+                {aiStatus.startsWith("Generating") && <button style={mutedAction} onClick={cancelRewrite}>Cancel</button>}
+                {aiStatus.includes("failed") && <button style={mutedAction} onClick={() => requestRewrite(true)}>Retry</button>}
+                {aiSuggestion && <div style={{ marginTop: 10, padding: 14, background: "#f8f6fa", borderRadius: 10 }}>
+                  <strong>Proposed replacement</strong><p style={{ whiteSpace: "pre-wrap" }}>{aiSuggestion}</p>
+                  <button style={action} disabled={busy || !canEdit} onClick={acceptRewrite}>Accept as branch revision</button>
+                  <button style={mutedAction} onClick={cancelRewrite}>Reject</button>
+                </div>}
+              </div>
 
               <div style={{ borderTop: "1px solid #eee9f1", marginTop: 22, paddingTop: 18 }}>
                 <h3><MessageSquare size={18} /> Review comments</h3>

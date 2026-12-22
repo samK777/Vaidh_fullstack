@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy import (
     create_engine, Column, Integer, String, DateTime, ForeignKey, Text,
-    UniqueConstraint,
+    UniqueConstraint, update,
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from cryptography.fernet import Fernet
@@ -115,6 +115,28 @@ class EvidenceCorrection(Base):
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
 
 
+class AIRewriteAttempt(Base):
+    __tablename__ = "ai_rewrite_attempts"
+    __table_args__ = (
+        UniqueConstraint("request_id", "attempt_number", name="uq_ai_attempt"),
+    )
+    id = Column(Integer, primary_key=True)
+    request_id = Column(String, nullable=False)
+    attempt_number = Column(Integer, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    case_id = Column(Integer, ForeignKey("cases.id"), nullable=False)
+    branch_id = Column(Integer, ForeignKey("branches.id"), nullable=False)
+    selected_text = Column(Text, nullable=False)
+    instruction = Column(Text, nullable=False)
+    context = Column(Text, default="")
+    branch_version = Column(Integer, nullable=False)
+    status = Column(String, nullable=False, default="ready")
+    suggestion = Column(Text, nullable=False)
+    accepted_branch_version = Column(Integer, nullable=True)
+    ready_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
 class Activity(Base):
     __tablename__ = "activities"
     id = Column(Integer, primary_key=True)
@@ -123,9 +145,6 @@ class Activity(Base):
     action = Column(String, nullable=False)
     details = Column(Text, default="")
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
-
-
-Base.metadata.create_all(engine)
 
 
 def password_hash(password):
@@ -309,6 +328,13 @@ class EvidenceCorrectionRequest(BaseModel):
 class AIRequest(BaseModel):
     selected_text: str
     instruction: str = "Improve clarity and professionalism"
+    case_id: int | None = None
+    branch_id: int | None = None
+    branch_version: int | None = None
+    request_id: str | None = None
+    attempt_number: int = 1
+    context: str = ""
+    demo_behavior: str = "normal"
 
 
 @app.get("/")
@@ -558,6 +584,158 @@ def ai_suggest(data: AIRequest, user: User = Depends(current_user)):
         ),
         "instruction": data.instruction
     }
+
+
+def serialize_ai_attempt(attempt):
+    return {
+        "request_id": attempt.request_id,
+        "attempt_number": attempt.attempt_number,
+        "user_id": attempt.user_id,
+        "case_id": attempt.case_id,
+        "branch_id": attempt.branch_id,
+        "selected_text": attempt.selected_text,
+        "instruction": attempt.instruction,
+        "context": attempt.context,
+        "branch_version": attempt.branch_version,
+        "status": attempt.status,
+        "suggestion": attempt.suggestion if attempt.status != "failed" else None,
+        "accepted_branch_version": attempt.accepted_branch_version,
+        "ready_at": attempt.ready_at.isoformat() if attempt.ready_at else None,
+    }
+
+
+def ai_attempt_is_pending(attempt):
+    if not attempt.ready_at:
+        return False
+    ready_at = attempt.ready_at
+    if ready_at.tzinfo is None:
+        ready_at = ready_at.replace(tzinfo=timezone.utc)
+    return ready_at > datetime.now(timezone.utc)
+
+
+@app.post("/ai/rewrite")
+def create_ai_rewrite(data: AIRequest, user: User = Depends(current_user),
+                      db: Session = Depends(get_db)):
+    if not data.case_id or not data.branch_id or not data.branch_version or not data.request_id:
+        raise HTTPException(400, "Matter, branch, branch version and request ID are required")
+    if data.attempt_number < 1 or data.demo_behavior not in {"normal", "delayed", "failed"}:
+        raise HTTPException(400, "Invalid attempt number or demo behavior")
+    branch = db.query(Branch).filter_by(id=data.branch_id, case_id=data.case_id).first()
+    if not branch:
+        raise HTTPException(404, "Branch not found")
+    require_case_access(data.case_id, user, db, write=True)
+    if branch.version != data.branch_version:
+        raise HTTPException(409, {"message": "Branch changed before the rewrite was requested.",
+                                  "current_version": branch.version})
+    if not data.selected_text.strip() or data.selected_text not in branch.content:
+        raise HTTPException(400, "Selected text must be present in the current branch")
+    prior = db.query(AIRewriteAttempt).filter_by(
+        request_id=data.request_id, attempt_number=data.attempt_number
+    ).first()
+    if prior:
+        if prior.user_id != user.id or prior.branch_id != branch.id:
+            raise HTTPException(404, "Rewrite attempt not found")
+        return serialize_ai_attempt(prior)
+    latest = db.query(AIRewriteAttempt).filter_by(request_id=data.request_id).order_by(
+        AIRewriteAttempt.attempt_number.desc()
+    ).first()
+    expected_attempt = (latest.attempt_number + 1) if latest else 1
+    if data.attempt_number != expected_attempt:
+        raise HTTPException(409, "Attempt number is out of sequence")
+    if data.demo_behavior == "failed":
+        status, suggestion, ready_at = "failed", "", None
+    else:
+        status = "ready"
+        if data.selected_text == "The Seller’s aggregate liability under this agreement shall not exceed INR 3,000,000.":
+            suggestion = "The Seller’s total liability under this agreement is limited to INR 3,000,000."
+        elif "clear" in data.instruction.lower() or "clar" in data.instruction.lower():
+            suggestion = data.selected_text.replace("shall not exceed", "is limited to").replace("aggregate liability", "total liability")
+        else:
+            suggestion = data.selected_text.strip()
+        ready_at = datetime.now(timezone.utc) + timedelta(seconds=2 if data.demo_behavior == "delayed" else 0)
+    attempt = AIRewriteAttempt(
+        request_id=data.request_id, attempt_number=data.attempt_number,
+        user_id=user.id, case_id=data.case_id, branch_id=branch.id,
+        selected_text=data.selected_text, instruction=data.instruction,
+        context=data.context, branch_version=branch.version, status=status,
+        suggestion=suggestion, ready_at=ready_at,
+    )
+    db.add(attempt)
+    db.commit()
+    db.refresh(attempt)
+    return serialize_ai_attempt(attempt)
+
+
+@app.get("/ai/rewrite/{request_id}/{attempt_number}")
+def get_ai_rewrite(request_id: str, attempt_number: int,
+                   user: User = Depends(current_user), db: Session = Depends(get_db)):
+    attempt = db.query(AIRewriteAttempt).filter_by(
+        request_id=request_id, attempt_number=attempt_number, user_id=user.id
+    ).first()
+    if not attempt:
+        raise HTTPException(404, "Rewrite attempt not found")
+    require_case_access(attempt.case_id, user, db)
+    if attempt.status == "ready" and ai_attempt_is_pending(attempt):
+        return {**serialize_ai_attempt(attempt), "status": "pending", "suggestion": None}
+    return serialize_ai_attempt(attempt)
+
+
+@app.post("/ai/rewrite/{request_id}/{attempt_number}/cancel")
+def cancel_ai_rewrite(request_id: str, attempt_number: int,
+                      user: User = Depends(current_user), db: Session = Depends(get_db)):
+    attempt = db.query(AIRewriteAttempt).filter_by(
+        request_id=request_id, attempt_number=attempt_number, user_id=user.id
+    ).first()
+    if not attempt:
+        raise HTTPException(404, "Rewrite attempt not found")
+    require_case_access(attempt.case_id, user, db, write=True)
+    if attempt.status != "accepted":
+        attempt.status = "cancelled"
+        db.commit()
+    return serialize_ai_attempt(attempt)
+
+
+@app.post("/ai/rewrite/{request_id}/{attempt_number}/accept")
+def accept_ai_rewrite(request_id: str, attempt_number: int,
+                      user: User = Depends(current_user), db: Session = Depends(get_db)):
+    attempt = db.query(AIRewriteAttempt).filter_by(
+        request_id=request_id, attempt_number=attempt_number, user_id=user.id
+    ).first()
+    if not attempt:
+        raise HTTPException(404, "Rewrite attempt not found")
+    require_case_access(attempt.case_id, user, db, write=True)
+    if attempt.status == "accepted":
+        return {"status": "already_accepted", "branch_id": attempt.branch_id,
+                "branch_version": attempt.accepted_branch_version}
+    if attempt.status != "ready":
+        raise HTTPException(409, f"Cannot accept a {attempt.status} suggestion")
+    latest = db.query(AIRewriteAttempt).filter_by(request_id=request_id).order_by(
+        AIRewriteAttempt.attempt_number.desc()
+    ).first()
+    if not latest or latest.attempt_number != attempt_number:
+        raise HTTPException(409, "This is an old attempt; review the latest attempt")
+    if ai_attempt_is_pending(attempt):
+        raise HTTPException(409, "Suggestion is still pending")
+    branch = db.query(Branch).filter_by(id=attempt.branch_id, case_id=attempt.case_id).first()
+    if not branch or branch.version != attempt.branch_version:
+        raise HTTPException(409, "Branch changed while the suggestion was pending")
+    if attempt.selected_text not in branch.content:
+        raise HTTPException(409, "Selected text changed while the suggestion was pending")
+    updated_content = branch.content.replace(attempt.selected_text, attempt.suggestion, 1)
+    result = db.execute(update(Branch).where(
+        Branch.id == branch.id, Branch.version == attempt.branch_version
+    ).values(content=updated_content, version=Branch.version + 1,
+             updated_at=datetime.now(timezone.utc)))
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(409, "Branch changed while applying the suggestion")
+    attempt.status = "accepted"
+    attempt.accepted_branch_version = attempt.branch_version + 1
+    db.add(Activity(case_id=attempt.case_id, user_id=user.id, action="ai_rewrite_accepted",
+                    details=f"AI rewrite {attempt.request_id} attempt {attempt.attempt_number} accepted"))
+    db.commit()
+    return {"status": "accepted", "branch_id": branch.id,
+            "branch_version": attempt.accepted_branch_version}
 
 # -------------------------------------------------------------------
 # Collaboration: drafts, branches and anchored review comments
