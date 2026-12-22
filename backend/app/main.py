@@ -1449,6 +1449,8 @@ def accept_case_invitation(data: InvitationAccept, db: Session = Depends(get_db)
             raise HTTPException(403, "An account from another firm cannot accept this invitation")
         if db.query(CaseAccess).filter_by(user_id=user.id, case_id=case.id).first():
             raise HTTPException(409, "This user already has matter access")
+        if not membership:
+            db.add(Membership(user_id=user.id, firm_id=case.firm_id, role=invitation.role))
     else:
         other_membership = None
         user = User(name=data.name.strip(), email=invitation.email,

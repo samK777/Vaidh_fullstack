@@ -103,6 +103,10 @@ export default function Home() {
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState("editor");
   const [inviteToken, setInviteToken] = useState("");
+  const [acceptInviteMode, setAcceptInviteMode] = useState(false);
+  const [acceptInviteToken, setAcceptInviteToken] = useState("");
+  const [acceptInviteName, setAcceptInviteName] = useState("");
+  const [acceptInvitePassword, setAcceptInvitePassword] = useState("");
   const [email, setEmail] = useState("maya@vaidh.demo");
   const [password, setPassword] = useState("maya123");
   const [loading, setLoading] = useState(false);
@@ -433,6 +437,27 @@ export default function Home() {
     }
   }
 
+  async function acceptInvite() {
+    setLoading(true);
+    setError("");
+    try {
+      const response = await request("/invites/accept", undefined, {
+        method: "POST", body: JSON.stringify({
+          token: acceptInviteToken, name: acceptInviteName, password: acceptInvitePassword,
+        }),
+      });
+      const data = await response.json();
+      setEmail(data.email);
+      setPassword(acceptInvitePassword);
+      setAcceptInviteMode(false);
+      setNotice("Invitation accepted. Sign in with the invited account to open the matter.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not accept invitation.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
   async function addComment() {
     if (!branch || !commentText.trim()) return;
     setBusy(true);
@@ -648,6 +673,19 @@ export default function Home() {
               {loading ? "Signing in..." : "Sign in"} <ArrowRight size={17} />
             </button>
           </form>
+          <button type="button" style={{ ...mutedAction, marginTop: 12 }} onClick={() => setAcceptInviteMode(value => !value)}>
+            {acceptInviteMode ? "Back to sign in" : "Accept a matter invitation"}
+          </button>
+          {acceptInviteMode && <div style={{ marginTop: 10 }}>
+            <label>Single-use invite token</label>
+            <input style={field} value={acceptInviteToken} onChange={e => setAcceptInviteToken(e.target.value)} />
+            <label>Your name</label>
+            <input style={field} value={acceptInviteName} onChange={e => setAcceptInviteName(e.target.value)} />
+            <label>Create account password (8+ characters)</label>
+            <input style={field} type="password" value={acceptInvitePassword} onChange={e => setAcceptInvitePassword(e.target.value)} />
+            <button type="button" style={action} disabled={loading || !acceptInviteToken || !acceptInviteName || acceptInvitePassword.length < 8} onClick={acceptInvite}>Accept invitation</button>
+          </div>}
+          {notice && <p role="status">{notice}</p>}
           <div className="demo-box">
             <div className="demo-title"><span>DEMO ACCESS</span><span>Choose a profile</span></div>
             {DEMOS.map(d => <button className="demo-user" key={d.email}
