@@ -11,7 +11,8 @@ from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy import (
-    create_engine, Column, Integer, String, DateTime, ForeignKey, Text
+    create_engine, Column, Integer, String, DateTime, ForeignKey, Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from cryptography.fernet import Fernet
@@ -84,6 +85,23 @@ class Document(Base):
     uploaded_by = Column(Integer, ForeignKey("users.id"), nullable=False)
     version = Column(Integer, default=1)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class SourceDocument(Base):
+    __tablename__ = "source_documents"
+    __table_args__ = (
+        UniqueConstraint("source_id", "source_revision", name="uq_source_revision"),
+    )
+    id = Column(Integer, primary_key=True)
+    document_id = Column(Integer, ForeignKey("documents.id"), unique=True, nullable=False)
+    source_id = Column(String, nullable=False)
+    source_revision = Column(Integer, nullable=False)
+    sha256 = Column(String(64), nullable=False)
+    matter_id = Column(String, nullable=False)
+    replaces_source_revision = Column(Integer, nullable=True)
+    original_filename = Column(String, nullable=False)
+    uploaded_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    imported_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
 
 
 class Activity(Base):
@@ -334,9 +352,24 @@ def list_documents(case_id: int, user: User = Depends(current_user),
                    db: Session = Depends(get_db)):
     require_case_access(case_id, user, db)
     docs = db.query(Document).filter_by(case_id=case_id).all()
+    source_rows = {
+        row.document_id: row
+        for row in db.query(SourceDocument).filter(
+            SourceDocument.document_id.in_([doc.id for doc in docs])
+        ).all()
+    } if docs else {}
     return [{
         "id": d.id, "filename": d.filename, "version": d.version,
-        "created_at": d.created_at.isoformat()
+        "created_at": d.created_at.isoformat(),
+        "source": ({
+            "source_id": source_rows[d.id].source_id,
+            "source_revision": source_rows[d.id].source_revision,
+            "sha256": source_rows[d.id].sha256,
+            "matter_id": source_rows[d.id].matter_id,
+            "replaces_source_revision": source_rows[d.id].replaces_source_revision,
+            "original_filename": source_rows[d.id].original_filename,
+            "imported_at": source_rows[d.id].imported_at.isoformat(),
+        } if d.id in source_rows else None)
     } for d in docs]
 
 

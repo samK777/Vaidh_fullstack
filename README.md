@@ -1,0 +1,76 @@
+# Vaidh Workspace
+
+Local prototype for a collaborative legal matter workspace. It uses FastAPI,
+SQLAlchemy and SQLite in the backend, with Next.js, React and TypeScript in the
+frontend. The supplied sample matters and documents are fictional assignment
+data.
+
+## Run locally
+
+Requirements: Python 3.11 or newer and Node.js 20 or newer.
+
+```sh
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+python seed.py
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+In another terminal:
+
+```sh
+cd frontend
+npm ci
+npm run dev
+```
+
+Open http://localhost:3000. The API is at http://127.0.0.1:8000.
+`DATABASE_URL` and `VAIDH_SECRET` can be set in `backend/.env` or the process
+environment. The example secret is a placeholder for local development.
+
+## Seed data and accounts
+
+`python seed.py` seeds the starting accounts, cases, and source documents. It is
+repeatable: existing source revisions with matching hashes are left in place.
+Every file is checked against `sample_data/source_manifest.json` before import
+and stored encrypted under `backend/storage/`. Agreement source revision 1 and
+revision 2 are separate records; revision 2 points to revision 1 as its
+predecessor.
+
+To intentionally rebuild a local database, run `python seed.py --reset`. This
+backs up an existing SQLite database beside the database file with the suffix
+`.pre-seed-backup`, clears application tables and encrypted uploads, then seeds
+the starting data again. The database and backup are ignored by Git.
+
+| User | Email | Local password | Role |
+|---|---|---|---|
+| Maya Sen | maya@vaidh.demo | maya123 | Partner |
+| Arjun Rao | arjun@vaidh.demo | arjun123 | Lawyer/editor |
+| Nisha Verma | nisha@vaidh.demo | nisha123 | Lawyer/editor |
+| Kabir Das | kabir@vaidh.demo | kabir123 | Reviewer |
+| Leena Shah | leena@vaidh.demo | leena123 | Partner |
+
+These are demo credentials for local testing only.
+
+## Tests
+
+```sh
+cd backend
+python -m pytest -q -p no:cacheprovider
+```
+
+The current tests cover collaboration/approval/merge scenarios and repeated
+source import with preserved source revisions. Each API scenario uses a
+temporary SQLite database.
+
+## Prototype limits
+
+This is an educational local prototype, not production legal software. Password
+credentials, session signing, Fernet key derivation, SQLite concurrency, and
+local file storage need a production security review before real client use.
+The importer maps the supplied logical matter IDs to the seeded local matter
+records by their known names; it does not yet provide general firm/client
+administration or invitations.
