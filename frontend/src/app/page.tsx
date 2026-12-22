@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   ArrowRight, BriefcaseBusiness, FileText, FolderOpen, LayoutDashboard,
   LogOut, Search, ShieldCheck, Upload, Download, Users, Clock3,
@@ -47,6 +47,17 @@ type Preview = {
   has_conflict: boolean; approved: boolean;
   already_merged: boolean; can_merge: boolean;
 };
+type BranchConflict = { serverVersion: number; serverContent: string; localContent: string };
+
+class ApiError extends Error {
+  status: number;
+  detail: unknown;
+  constructor(message: string, status: number, detail: unknown) {
+    super(message);
+    this.status = status;
+    this.detail = detail;
+  }
+}
 
 const DEMOS = [
   { name: "Maya Sen", email: "maya@vaidh.demo", password: "maya123", role: "Partner" },
@@ -68,9 +79,10 @@ async function request(path: string, token?: string, options: RequestInit = {}) 
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     const detail = data.detail;
-    throw new Error(
+    throw new ApiError(
       typeof detail === "string" ? detail :
-      detail ? JSON.stringify(detail) : `Request failed (${response.status})`
+      detail ? JSON.stringify(detail) : `Request failed (${response.status})`,
+      response.status, detail
     );
   }
   return response;
@@ -97,6 +109,10 @@ export default function Home() {
   const [multiMergeApproved, setMultiMergeApproved] = useState(false);
   const [branchContent, setBranchContent] = useState("");
   const [branchSaveId, setBranchSaveId] = useState("");
+  const [branchConflict, setBranchConflict] = useState<BranchConflict | null>(null);
+  const [conflictResolution, setConflictResolution] = useState("");
+  const [isOnline, setIsOnline] = useState(() => typeof navigator === "undefined" ? true : navigator.onLine);
+  const [presence, setPresence] = useState<Array<{ user_id: number; name: string; last_seen: string }>>([]);
   const [comments, setComments] = useState<Comment[]>([]);
   const [commentText, setCommentText] = useState("");
   const [anchorText, setAnchorText] = useState("");
@@ -178,6 +194,17 @@ export default function Home() {
       });
   }, []);
 
+  useEffect(() => {
+    const online = () => setIsOnline(true);
+    const offline = () => setIsOnline(false);
+    window.addEventListener("online", online);
+    window.addEventListener("offline", offline);
+    return () => {
+      window.removeEventListener("online", online);
+      window.removeEventListener("offline", offline);
+    };
+  }, []);
+
   async function loadDrafts(caseId: number, auth = token) {
     const response = await request(`/cases/${caseId}/drafts`, auth);
     const data: Draft[] = await response.json();
@@ -192,10 +219,10 @@ export default function Home() {
     }
   }
 
-  async function loadBranches(caseId: number, auth = token) {
+  const loadBranches = useCallback(async (caseId: number, auth = token) => {
     const response = await request(`/cases/${caseId}/branches`, auth);
     setBranches(await response.json());
-  }
+  }, [token]);
 
   async function openMatter(matter: Matter) {
     setSelected(matter);
@@ -308,7 +335,26 @@ export default function Home() {
       const data: Branch = await response.json();
       setBranch(data);
       setBranchSaveId("");
-      setBranchContent(data.content);
+      const pendingKey = user ? `vaidh-pending-branch-${user.id}-${id}` : "";
+      const pendingRaw = pendingKey ? localStorage.getItem(pendingKey) : null;
+      let restoredPending = false;
+      if (pendingRaw) {
+        try {
+          const pending = JSON.parse(pendingRaw) as { content: string; base_version: number; save_id: string };
+          if (pending.content !== data.content) {
+            setBranchContent(pending.content);
+            setBranchSaveId(pending.save_id);
+            if (pending.base_version !== data.version) {
+              setBranchConflict({ serverVersion: data.version, serverContent: data.content, localContent: pending.content });
+              setConflictResolution(pending.content);
+            }
+            restoredPending = true;
+          }
+        } catch {
+          if (pendingKey) localStorage.removeItem(pendingKey);
+        }
+      }
+      if (!restoredPending) setBranchContent(data.content);
       setPreview(null);
       const [commentResponse, approvalResponse, versionResponse] = await Promise.all([
         request(`/branches/${id}/comments`, token),
@@ -324,9 +370,9 @@ export default function Home() {
     }
   }
 
-  async function saveBranch() {
+  const saveBranch = useCallback(async (autosaveId?: string) => {
     if (!branch) return;
-    const saveId = branchSaveId || crypto.randomUUID();
+    const saveId = autosaveId || branchSaveId || crypto.randomUUID();
     setBranchSaveId(saveId);
     setBusy(true);
     setError("");
@@ -344,16 +390,95 @@ export default function Home() {
       setBranch(data);
       setBranchContent(data.content);
       setBranchSaveId("");
+      setBranchConflict(null);
+      if (user) localStorage.removeItem(`vaidh-pending-branch-${user.id}-${branch.id}`);
       setPreview(null);
       setApprovalStatus("stale");
       if (selected) await loadBranches(selected.id);
       setNotice(`Branch saved · Version ${data.version}. Previous approval is now stale.`);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.detail && typeof err.detail === "object") {
+        const detail = err.detail as { current_version?: number; current_content?: string };
+        if (detail.current_version && typeof detail.current_content === "string") {
+          setBranchConflict({ serverVersion: detail.current_version, serverContent: detail.current_content, localContent: branchContent });
+          setConflictResolution(branchContent);
+        }
+      }
       setError(err instanceof Error ? err.message : "Branch save failed.");
     } finally {
       setBusy(false);
     }
+  }, [branch, branchContent, branchSaveId, token, selected, user, loadBranches]);
+
+  async function resolveBranchConflict() {
+    if (!branch || !branchConflict || !canEdit) return;
+    setBusy(true);
+    try {
+      const saveId = crypto.randomUUID();
+      const response = await request(`/branches/${branch.id}`, token, {
+        method: "PUT", body: JSON.stringify({ content: conflictResolution,
+          expected_version: branchConflict.serverVersion, save_id: saveId,
+          change_note: "Resolved concurrent edits" }),
+      });
+      const data: Branch = await response.json();
+      setBranch(data);
+      setBranchContent(data.content);
+      setBranchConflict(null);
+      setBranchSaveId("");
+      setNotice(`Conflict resolved as branch v${data.version}; both copies were available during resolution.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not resolve branch conflict.");
+    } finally {
+      setBusy(false);
+    }
   }
+
+  useEffect(() => {
+    if (!branch || !user || !canEdit || branchConflict || branchContent === branch.content) return;
+    const saveId = branchSaveId || crypto.randomUUID();
+    const pendingKey = `vaidh-pending-branch-${user.id}-${branch.id}`;
+    localStorage.setItem(pendingKey, JSON.stringify({
+      content: branchContent, base_version: branch.version, save_id: saveId,
+    }));
+    if (!isOnline) return;
+    const timer = window.setTimeout(() => { void saveBranch(saveId); }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [branch, branchContent, branchSaveId, branchConflict, canEdit, isOnline, saveBranch, user]);
+
+  useEffect(() => {
+    if (!branch || !token) return;
+    let stopped = false;
+    const sync = async () => {
+      try {
+        await request(`/branches/${branch.id}/presence`, token, { method: "POST" });
+        const [branchResponse, presenceResponse] = await Promise.all([
+          request(`/branches/${branch.id}`, token),
+          request(`/branches/${branch.id}/presence`, token),
+        ]);
+        if (stopped) return;
+        const remote: Branch = await branchResponse.json();
+        setPresence(await presenceResponse.json());
+        if (remote.version > branch.version) {
+          if (branchContent === branch.content) {
+            setBranch(remote);
+            setBranchContent(remote.content);
+            const versionsResponse = await request(`/branches/${branch.id}/versions`, token);
+            if (!stopped) setBranchVersions(await versionsResponse.json());
+          } else {
+            setBranchConflict({ serverVersion: remote.version, serverContent: remote.content, localContent: branchContent });
+            setConflictResolution(branchContent);
+          }
+        }
+      } catch (err) {
+        if (!stopped && err instanceof ApiError && err.status === 403) {
+          setError("Matter access was revoked. Local unsent text remains on this device and was not saved.");
+        }
+      }
+    };
+    void sync();
+    const timer = window.setInterval(() => { void sync(); }, 2500);
+    return () => { stopped = true; window.clearInterval(timer); };
+  }, [branch, branchContent, token]);
 
   async function restoreBranchVersion(version: BranchVersion) {
     if (!branch || !canEdit) return;
@@ -1031,6 +1156,10 @@ export default function Home() {
                 <div><span className="eyebrow">BRANCH WORKSPACE</span><h2>{branch.name}</h2></div>
                 <span className="access-pill">Branch v{branch.version}</span>
               </div>
+            <p role="status" style={{ color: isOnline ? "#466b54" : "#9b5d38" }}>
+              {isOnline ? "Online · changes autosave after a short pause" : "Offline · unsent edits are kept in this browser"}
+              {presence.length > 0 && ` · Present: ${presence.map(item => item.name).join(", ")}`}
+            </p>
               <textarea style={{ ...field, minHeight: 190, resize: "vertical", lineHeight: 1.65 }}
                 value={branchContent} onChange={e => { setBranchContent(e.target.value); setBranchSaveId(""); }}
                 onSelect={e => {
@@ -1039,9 +1168,20 @@ export default function Home() {
                   if (start !== end) setSelectedText(e.currentTarget.value.slice(start, end));
                 }}
                 readOnly={!canEdit} />
-              <button style={action} disabled={busy || !canEdit} onClick={saveBranch}>
+              <button style={action} disabled={busy || !canEdit} onClick={() => saveBranch()}>
                 <Save size={16} /> Save branch
               </button>
+              {branchConflict && <div style={{ marginTop: 14, border: "1px solid #c8878f", padding: 14, borderRadius: 10 }}>
+                <h3>Concurrent edit needs resolution</h3>
+                <p>Your local edit and the latest server version are both preserved below.</p>
+                <label>Latest saved version v{branchConflict.serverVersion}</label>
+                <pre style={{ whiteSpace: "pre-wrap", background: "#f8f6fa", padding: 10 }}>{branchConflict.serverContent}</pre>
+                <label>Your unsent copy</label>
+                <pre style={{ whiteSpace: "pre-wrap", background: "#f8f6fa", padding: 10 }}>{branchConflict.localContent}</pre>
+                <label>Resolved text</label>
+                <textarea style={{ ...field, minHeight: 120 }} value={conflictResolution} onChange={e => setConflictResolution(e.target.value)} />
+                <button style={action} disabled={busy || !canEdit} onClick={resolveBranchConflict}>Save resolution as a new version</button>
+              </div>}
               <div style={{ marginTop: 16 }}>
                 <strong>Immutable versions</strong>
                 {branchVersions.map(version => <div key={version.id} className="document-row">

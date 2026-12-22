@@ -819,6 +819,15 @@ class BranchRevision(Base):
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
 
 
+class BranchPresence(Base):
+    __tablename__ = "branch_presence"
+    __table_args__ = (UniqueConstraint("branch_id", "user_id", name="uq_branch_presence_user"),)
+    id = Column(Integer, primary_key=True)
+    branch_id = Column(Integer, ForeignKey("branches.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    last_seen = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
 class ReviewComment(Base):
     __tablename__ = "review_comments"
 
@@ -1188,6 +1197,45 @@ def restore_branch_version(branch_id: int, data: BranchRestore,
     db.commit()
     db.refresh(branch)
     return serialize_branch(branch)
+
+
+@app.post("/branches/{branch_id}/presence")
+def heartbeat_branch_presence(branch_id: int, user: User = Depends(current_user),
+                              db: Session = Depends(get_db)):
+    branch = db.query(Branch).filter_by(id=branch_id).first()
+    if not branch:
+        raise HTTPException(404, "Branch not found")
+    require_case_access(branch.case_id, user, db)
+    now = datetime.now(timezone.utc)
+    presence = db.query(BranchPresence).filter_by(branch_id=branch_id, user_id=user.id).first()
+    if presence:
+        presence.last_seen = now
+    else:
+        db.add(BranchPresence(branch_id=branch_id, user_id=user.id, last_seen=now))
+    db.commit()
+    return {"online": True, "last_seen": now.isoformat()}
+
+
+@app.get("/branches/{branch_id}/presence")
+def get_branch_presence(branch_id: int, user: User = Depends(current_user),
+                        db: Session = Depends(get_db)):
+    branch = db.query(Branch).filter_by(id=branch_id).first()
+    if not branch:
+        raise HTTPException(404, "Branch not found")
+    require_case_access(branch.case_id, user, db)
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=60)
+    entries = db.query(BranchPresence, User).join(
+        User, User.id == BranchPresence.user_id
+    ).filter(BranchPresence.branch_id == branch_id).all()
+    result = []
+    for presence, member in entries:
+        last_seen = presence.last_seen
+        if last_seen.tzinfo is None:
+            last_seen = last_seen.replace(tzinfo=timezone.utc)
+        if last_seen >= cutoff:
+            result.append({"user_id": member.id, "name": member.name,
+                           "last_seen": last_seen.isoformat()})
+    return result
 
 
 @app.get("/branches/{branch_id}/comments")

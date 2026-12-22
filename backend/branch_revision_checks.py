@@ -24,6 +24,9 @@ with TestClient(app) as client:
     branch = client.post(f"/drafts/{draft['id']}/branches", headers=arjun, json={
         "name": "Revision history", "change_note": "Initial branch"
     }).json()
+    assert client.post(f"/branches/{branch['id']}/presence", headers=arjun).status_code == 200
+    present = client.get(f"/branches/{branch['id']}/presence", headers=maya).json()
+    assert any(member["name"] == "Arjun Rao" for member in present)
     first = client.get(f"/branches/{branch['id']}/versions", headers=maya).json()
     assert len(first) == 1 and first[0]["content"] == "Version one text."
     save_data = {"content": "Version two text.", "expected_version": 1,
@@ -49,5 +52,11 @@ with TestClient(app) as client:
     assert len(final_versions) == 4
     assert {v["version"]: v["content"] for v in final_versions}[1] == "Version one text."
     assert {v["version"]: v["content"] for v in final_versions}[2] == "Version two text."
+
+with TestClient(app) as restarted_client:
+    token_response = restarted_client.post("/auth/login", json={"email": "maya@vaidh.demo", "password": "maya123"}).json()
+    maya_after_restart = {"Authorization": f"Bearer {token_response['access_token']}"}
+    recovered = restarted_client.get(f"/branches/{branch['id']}", headers=maya_after_restart).json()
+    assert recovered["version"] == 4 and recovered["content"] == "Version one text."
 
 tmp.cleanup()

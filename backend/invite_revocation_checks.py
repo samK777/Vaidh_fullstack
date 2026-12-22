@@ -68,10 +68,12 @@ with TestClient(app) as client:
         "selected_text": phrase, "instruction": "Clarify", "context": phrase,
     })
     assert rewrite.status_code == 200
+    assert client.post(f"/branches/{branch['id']}/presence", headers=nisha).status_code == 200
     nisha_id = client.get("/auth/me", headers=nisha).json()["id"]
     assert client.delete(f"/cases/{case_id}/access/{nisha_id}", headers=maya).status_code == 200
     assert client.get(f"/cases/{case_id}", headers=nisha).status_code == 403
     assert client.get(f"/branches/{branch['id']}", headers=nisha).status_code == 403
+    assert client.get(f"/branches/{branch['id']}/presence", headers=nisha).status_code == 403
     assert client.put(f"/branches/{branch['id']}", headers=nisha, json={
         "content": "Nisha's unsent offline edit.", "expected_version": 1
     }).status_code == 403

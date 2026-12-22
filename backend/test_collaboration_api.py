@@ -39,3 +39,7 @@ def test_immutable_branch_revision_checks():
 
 def test_three_way_merge_checks():
     run_check("multi_merge_checks.py")
+
+
+def test_collaboration_latency_measurement():
+    run_check("collaboration_latency_check.py")

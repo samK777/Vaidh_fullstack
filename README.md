@@ -93,6 +93,22 @@ The current tests cover collaboration/approval/merge scenarios and repeated
 source import with preserved source revisions. Each API scenario uses a
 temporary SQLite database.
 
+## Collaboration and recovery
+
+Branch presence and content sync use authenticated polling: the browser sends
+a presence heartbeat and checks the branch every 2.5 seconds. Branch text
+autosaves after a short pause with a compare-and-swap version and save ID. Local
+unsent text is kept in browser storage while offline. When the server has a
+newer version, both copies are shown and the user must save a resolution. This
+is optimistic version control, not CRDT merging. Different arrival orders are
+handled by version checks and resolution instead of automatic operation
+reordering.
+
+One edit-to-visible measurement was **2,521 ms**. I measured from the start of
+Arjun’s authenticated branch save request to Nisha’s first authenticated poll
+that returned the new version, using `backend/collaboration_latency_check.py`
+and the UI’s 2.5-second polling interval.
+
 ## Branch history and merge safety
 
 Every branch has immutable revision rows with author, timestamp, change note,
