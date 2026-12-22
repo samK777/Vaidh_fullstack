@@ -756,6 +756,13 @@ def accept_ai_rewrite(request_id: str, attempt_number: int,
         raise HTTPException(409, "Branch changed while applying the suggestion")
     attempt.status = "accepted"
     attempt.accepted_branch_version = attempt.branch_version + 1
+    db.add(BranchRevision(
+        branch_id=branch.id, version=attempt.branch_version + 1,
+        parent_version=attempt.branch_version, content=updated_content,
+        author_id=user.id,
+        change_note=f"Accepted AI rewrite attempt {attempt.attempt_number}",
+        save_id=f"ai:{attempt.request_id}:{attempt.attempt_number}",
+    ))
     db.add(Activity(case_id=attempt.case_id, user_id=user.id, action="ai_rewrite_accepted",
                     details=f"AI rewrite {attempt.request_id} attempt {attempt.attempt_number} accepted"))
     db.commit()
@@ -793,6 +800,23 @@ class Branch(Base):
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
+class BranchRevision(Base):
+    __tablename__ = "branch_revisions"
+    __table_args__ = (
+        UniqueConstraint("branch_id", "version", name="uq_branch_revision_version"),
+        UniqueConstraint("branch_id", "save_id", name="uq_branch_revision_save_id"),
+    )
+    id = Column(Integer, primary_key=True)
+    branch_id = Column(Integer, ForeignKey("branches.id"), nullable=False)
+    version = Column(Integer, nullable=False)
+    parent_version = Column(Integer, nullable=False)
+    content = Column(Text, nullable=False)
+    author_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    change_note = Column(Text, nullable=False)
+    save_id = Column(String, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
 class ReviewComment(Base):
     __tablename__ = "review_comments"
 
@@ -815,6 +839,16 @@ class BranchApproval(Base):
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
+class BranchApprovalSnapshot(Base):
+    __tablename__ = "branch_approval_snapshots"
+    id = Column(Integer, primary_key=True)
+    approval_id = Column(Integer, ForeignKey("branch_approvals.id"), unique=True, nullable=False)
+    branch_version = Column(Integer, nullable=False)
+    content_sha256 = Column(String(64), nullable=False)
+    approved_content = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
 Base.metadata.create_all(engine)
 
 
@@ -830,11 +864,14 @@ class DraftUpdate(BaseModel):
 
 class BranchCreate(BaseModel):
     name: str
+    change_note: str = "Branch created"
 
 
 class BranchUpdate(BaseModel):
     content: str
     expected_version: int
+    change_note: str = "Branch edit"
+    save_id: str | None = None
 
 
 class CommentCreate(BaseModel):
@@ -1000,6 +1037,12 @@ def create_branch(
         created_by=user.id,
     )
     db.add(branch)
+    db.flush()
+    db.add(BranchRevision(
+        branch_id=branch.id, version=1, parent_version=draft.version,
+        content=branch.content, author_id=user.id,
+        change_note=data.change_note.strip() or "Branch created",
+    ))
     db.commit()
     db.refresh(branch)
     return serialize_branch(branch)
@@ -1038,11 +1081,17 @@ def update_branch(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
-    branch = db.query(Branch).filter_by(id=branch_id).with_for_update().first()
+    branch = db.query(Branch).filter_by(id=branch_id).first()
     if not branch:
         raise HTTPException(404, "Branch not found")
 
     require_case_access(branch.case_id, user, db, write=True)
+
+    if data.save_id:
+        retry = db.query(BranchRevision).filter_by(branch_id=branch_id, save_id=data.save_id).first()
+        if retry:
+            return {**serialize_branch(branch), "saved_version": retry.version,
+                    "retry": True, "saved_content": retry.content}
 
     if branch.version != data.expected_version:
         raise HTTPException(
@@ -1054,9 +1103,23 @@ def update_branch(
             },
         )
 
+    parent_version = branch.version
+    new_version = parent_version + 1
+    result = db.execute(update(Branch).where(
+        Branch.id == branch.id, Branch.version == parent_version
+    ).values(content=data.content, version=new_version, updated_at=datetime.now(timezone.utc)))
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(409, "Branch changed while this save was being applied")
+    branch.version = new_version
     branch.content = data.content
-    branch.version += 1
     branch.updated_at = datetime.now(timezone.utc)
+    revision = BranchRevision(
+        branch_id=branch.id, version=new_version, parent_version=parent_version,
+        content=data.content, author_id=user.id,
+        change_note=data.change_note.strip() or "Branch edit", save_id=data.save_id,
+    )
+    db.add(revision)
 
     db.add(Activity(
         case_id=branch.case_id,
@@ -1067,6 +1130,61 @@ def update_branch(
     db.commit()
     db.refresh(branch)
 
+    return {**serialize_branch(branch), "saved_version": branch.version, "retry": False}
+
+
+@app.get("/branches/{branch_id}/versions")
+def list_branch_versions(branch_id: int, user: User = Depends(current_user),
+                         db: Session = Depends(get_db)):
+    branch = db.query(Branch).filter_by(id=branch_id).first()
+    if not branch:
+        raise HTTPException(404, "Branch not found")
+    require_case_access(branch.case_id, user, db)
+    versions = db.query(BranchRevision).filter_by(branch_id=branch_id).order_by(
+        BranchRevision.version.desc()
+    ).all()
+    return [{"id": item.id, "version": item.version, "parent_version": item.parent_version,
+             "author_id": item.author_id, "change_note": item.change_note,
+             "created_at": item.created_at.isoformat(), "content": item.content}
+            for item in versions]
+
+
+class BranchRestore(BaseModel):
+    revision_id: int
+    expected_version: int
+    change_note: str = "Restored earlier wording"
+
+
+@app.post("/branches/{branch_id}/restore")
+def restore_branch_version(branch_id: int, data: BranchRestore,
+                           user: User = Depends(current_user),
+                           db: Session = Depends(get_db)):
+    branch = db.query(Branch).filter_by(id=branch_id).first()
+    if not branch:
+        raise HTTPException(404, "Branch not found")
+    require_case_access(branch.case_id, user, db, write=True)
+    revision = db.query(BranchRevision).filter_by(id=data.revision_id, branch_id=branch_id).first()
+    if not revision:
+        raise HTTPException(404, "Branch version not found")
+    if branch.version != data.expected_version:
+        raise HTTPException(409, {"message": "Branch changed before restore.",
+                                  "current_version": branch.version, "current_content": branch.content})
+    parent_version = branch.version
+    new_version = parent_version + 1
+    result = db.execute(update(Branch).where(
+        Branch.id == branch_id, Branch.version == parent_version
+    ).values(content=revision.content, version=new_version,
+             updated_at=datetime.now(timezone.utc)))
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(409, "Branch changed while restoring")
+    db.add(BranchRevision(
+        branch_id=branch_id, version=new_version, parent_version=parent_version,
+        content=revision.content, author_id=user.id,
+        change_note=data.change_note.strip() or f"Restored version {revision.version}",
+    ))
+    db.commit()
+    db.refresh(branch)
     return serialize_branch(branch)
 
 
@@ -1151,6 +1269,12 @@ def approve_branch(
         approved_version=branch.version,
     )
     db.add(approval)
+    db.flush()
+    db.add(BranchApprovalSnapshot(
+        approval_id=approval.id, branch_version=branch.version,
+        content_sha256=hashlib.sha256(branch.content.encode()).hexdigest(),
+        approved_content=branch.content,
+    ))
     db.commit()
     db.refresh(approval)
 
@@ -1180,7 +1304,11 @@ def get_branch_approval(
     if not approval:
         return {"status": "not_approved"}
 
-    if approval.approved_version != branch.version:
+    snapshot = db.query(BranchApprovalSnapshot).filter_by(approval_id=approval.id).first()
+    content_hash = hashlib.sha256(branch.content.encode()).hexdigest()
+    if (approval.approved_version != branch.version or not snapshot
+            or snapshot.branch_version != branch.version
+            or snapshot.content_sha256 != content_hash):
         return {
             "status": "stale",
             "approved_version": approval.approved_version,
@@ -1235,8 +1363,14 @@ def merge_preview(
         branch_id=branch.id
     ).order_by(BranchApproval.id.desc()).first()
 
+    approval_snapshot = db.query(BranchApprovalSnapshot).filter_by(
+        approval_id=approval.id
+    ).first() if approval else None
+
     approved = bool(
         approval and approval.approved_version == branch.version
+        and approval_snapshot and approval_snapshot.branch_version == branch.version
+        and approval_snapshot.content_sha256 == hashlib.sha256(branch.content.encode()).hexdigest()
     )
 
     already_merged = db.query(MergeRecord).filter_by(
@@ -1324,7 +1458,12 @@ def merge_branch(
         branch_id=branch.id
     ).order_by(BranchApproval.id.desc()).first()
 
-    if not approval or approval.approved_version != branch.version:
+    approval_snapshot = db.query(BranchApprovalSnapshot).filter_by(
+        approval_id=approval.id
+    ).first() if approval else None
+    if (not approval or approval.approved_version != branch.version or not approval_snapshot
+            or approval_snapshot.branch_version != branch.version
+            or approval_snapshot.content_sha256 != hashlib.sha256(branch.content.encode()).hexdigest()):
         raise HTTPException(409, "Branch needs fresh partner approval before merging")
 
     # Atomic compare-and-swap: update only if the draft still has

@@ -31,3 +31,7 @@ def test_ai_rewrite_checks():
 
 def test_invites_and_revocation_checks():
     run_check("invite_revocation_checks.py")
+
+
+def test_immutable_branch_revision_checks():
+    run_check("branch_revision_checks.py")

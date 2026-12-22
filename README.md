@@ -93,6 +93,17 @@ The current tests cover collaboration/approval/merge scenarios and repeated
 source import with preserved source revisions. Each API scenario uses a
 temporary SQLite database.
 
+## Branch history and merge safety
+
+Every branch has immutable revision rows with author, timestamp, change note,
+parent version, and saved content. Restoring a prior version creates another
+revision. Branch saves accept a client save ID so retrying after a lost response
+returns the original result without adding another revision. Partner approval
+stores the exact branch content and SHA-256 alongside the version; later edits
+make it stale. The current merge updates the parent draft with a version
+compare-and-swap and writes its merge record in the same database transaction.
+SQLite does not use `FOR UPDATE` for this guarantee.
+
 ## Prototype limits
 
 This is an educational local prototype, not production legal software. Password

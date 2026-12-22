@@ -32,6 +32,7 @@ type Branch = {
   id: number; name: string; content: string; version: number;
   base_version: number; draft_id: number;
 };
+type BranchVersion = { id: number; version: number; parent_version: number; author_id: number; change_note: string; created_at: string; content: string };
 type Comment = {
   id: number; body: string; anchor_text: string;
   user_id: number; status: string;
@@ -85,7 +86,9 @@ export default function Home() {
   const [draftContent, setDraftContent] = useState("");
   const [branches, setBranches] = useState<Branch[]>([]);
   const [branch, setBranch] = useState<Branch | null>(null);
+  const [branchVersions, setBranchVersions] = useState<BranchVersion[]>([]);
   const [branchContent, setBranchContent] = useState("");
+  const [branchSaveId, setBranchSaveId] = useState("");
   const [comments, setComments] = useState<Comment[]>([]);
   const [commentText, setCommentText] = useState("");
   const [anchorText, setAnchorText] = useState("");
@@ -296,15 +299,18 @@ export default function Home() {
       const response = await request(`/branches/${id}`, token);
       const data: Branch = await response.json();
       setBranch(data);
+      setBranchSaveId("");
       setBranchContent(data.content);
       setPreview(null);
-      const [commentResponse, approvalResponse] = await Promise.all([
+      const [commentResponse, approvalResponse, versionResponse] = await Promise.all([
         request(`/branches/${id}/comments`, token),
         request(`/branches/${id}/approval`, token),
+        request(`/branches/${id}/versions`, token),
       ]);
       setComments(await commentResponse.json());
       const approval = await approvalResponse.json();
       setApprovalStatus(approval.status);
+      setBranchVersions(await versionResponse.json());
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not load branch.");
     }
@@ -312,6 +318,8 @@ export default function Home() {
 
   async function saveBranch() {
     if (!branch) return;
+    const saveId = branchSaveId || crypto.randomUUID();
+    setBranchSaveId(saveId);
     setBusy(true);
     setError("");
     try {
@@ -320,17 +328,38 @@ export default function Home() {
         body: JSON.stringify({
           content: branchContent,
           expected_version: branch.version,
+          save_id: saveId,
+          change_note: "Saved branch edits",
         }),
       });
       const data: Branch = await response.json();
       setBranch(data);
       setBranchContent(data.content);
+      setBranchSaveId("");
       setPreview(null);
       setApprovalStatus("stale");
       if (selected) await loadBranches(selected.id);
       setNotice(`Branch saved · Version ${data.version}. Previous approval is now stale.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Branch save failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function restoreBranchVersion(version: BranchVersion) {
+    if (!branch || !canEdit) return;
+    const note = window.prompt(`Restore version ${version.version}. Add a change note:`, `Restored version ${version.version}`);
+    if (!note?.trim()) return;
+    setBusy(true);
+    try {
+      await request(`/branches/${branch.id}/restore`, token, {
+        method: "POST", body: JSON.stringify({ revision_id: version.id, expected_version: branch.version, change_note: note }),
+      });
+      await openBranch(branch.id);
+      setNotice(`Restored wording as a new version after v${branch.version}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not restore version.");
     } finally {
       setBusy(false);
     }
@@ -908,7 +937,7 @@ export default function Home() {
                 <span className="access-pill">Branch v{branch.version}</span>
               </div>
               <textarea style={{ ...field, minHeight: 190, resize: "vertical", lineHeight: 1.65 }}
-                value={branchContent} onChange={e => setBranchContent(e.target.value)}
+                value={branchContent} onChange={e => { setBranchContent(e.target.value); setBranchSaveId(""); }}
                 onSelect={e => {
                   const start = e.currentTarget.selectionStart;
                   const end = e.currentTarget.selectionEnd;
@@ -918,6 +947,13 @@ export default function Home() {
               <button style={action} disabled={busy || !canEdit} onClick={saveBranch}>
                 <Save size={16} /> Save branch
               </button>
+              <div style={{ marginTop: 16 }}>
+                <strong>Immutable versions</strong>
+                {branchVersions.map(version => <div key={version.id} className="document-row">
+                  <div className="doc-info"><strong>v{version.version} · {version.change_note}</strong><small>Parent v{version.parent_version} · {team.find(member => member.id === version.author_id)?.name || `User ${version.author_id}`} · {new Date(version.created_at).toLocaleString()}</small></div>
+                  {canEdit && version.version !== branch.version && <button style={mutedAction} disabled={busy} onClick={() => restoreBranchVersion(version)}>Restore as new version</button>}
+                </div>)}
+              </div>
 
               <div style={{ borderTop: "1px solid #eee9f1", marginTop: 22, paddingTop: 18 }}>
                 <h3>AI rewrite selected text</h3>
