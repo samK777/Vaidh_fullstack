@@ -137,6 +137,19 @@ class AIRewriteAttempt(Base):
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
 
 
+class CaseInvitation(Base):
+    __tablename__ = "case_invitations"
+    id = Column(Integer, primary_key=True)
+    token_hash = Column(String(64), unique=True, nullable=False)
+    case_id = Column(Integer, ForeignKey("cases.id"), nullable=False)
+    email = Column(String, nullable=False)
+    role = Column(String, nullable=False)
+    invited_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    used_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
 class Activity(Base):
     __tablename__ = "activities"
     id = Column(Integer, primary_key=True)
@@ -335,6 +348,18 @@ class AIRequest(BaseModel):
     attempt_number: int = 1
     context: str = ""
     demo_behavior: str = "normal"
+
+
+class InvitationCreate(BaseModel):
+    email: str
+    role: str
+    expires_in_hours: int = 24
+
+
+class InvitationAccept(BaseModel):
+    token: str
+    name: str
+    password: str
 
 
 @app.get("/")
@@ -1367,3 +1392,102 @@ def get_case_team(
             })
 
     return team
+
+
+@app.post("/cases/{case_id}/invites")
+def create_case_invitation(case_id: int, data: InvitationCreate,
+                           user: User = Depends(current_user),
+                           db: Session = Depends(get_db)):
+    _, access = require_case_access(case_id, user, db)
+    if access.role != "partner":
+        raise HTTPException(403, "Only a matter partner can invite team members")
+    email = data.email.strip().lower()
+    if "@" not in email or data.role not in {"editor", "reviewer"}:
+        raise HTTPException(400, "Enter an email and choose editor or reviewer")
+    if not 1 <= data.expires_in_hours <= 168:
+        raise HTTPException(400, "Invitation expiry must be between 1 and 168 hours")
+    raw_token = secrets.token_urlsafe(32)
+    invitation = CaseInvitation(
+        token_hash=hashlib.sha256(raw_token.encode()).hexdigest(),
+        case_id=case_id, email=email, role=data.role, invited_by=user.id,
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=data.expires_in_hours),
+    )
+    db.add(invitation)
+    db.commit()
+    db.refresh(invitation)
+    return {"id": invitation.id, "email": invitation.email, "role": invitation.role,
+            "expires_at": invitation.expires_at.isoformat(), "invite_token": raw_token,
+            "accept_endpoint": "/invites/accept"}
+
+
+@app.post("/invites/accept")
+def accept_case_invitation(data: InvitationAccept, db: Session = Depends(get_db)):
+    if len(data.password) < 8 or not data.name.strip():
+        raise HTTPException(400, "Enter your name and a password of at least 8 characters")
+    token_hash = hashlib.sha256(data.token.encode()).hexdigest()
+    invitation = db.query(CaseInvitation).filter_by(token_hash=token_hash).first()
+    if not invitation:
+        raise HTTPException(404, "Invitation not found")
+    if invitation.used_at:
+        raise HTTPException(409, "Invitation has already been used")
+    expires_at = invitation.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+    if expires_at <= now:
+        raise HTTPException(410, "Invitation has expired")
+    case = db.query(Case).filter_by(id=invitation.case_id).first()
+    if not case:
+        raise HTTPException(404, "Matter no longer exists")
+    user = db.query(User).filter(User.email == invitation.email).first()
+    if user:
+        if not verify_password(data.password, user.password_hash):
+            raise HTTPException(401, "Sign in with the invited account password")
+        membership = db.query(Membership).filter_by(user_id=user.id, firm_id=case.firm_id).first()
+        other_membership = db.query(Membership).filter_by(user_id=user.id).first()
+        if other_membership and not membership:
+            raise HTTPException(403, "An account from another firm cannot accept this invitation")
+        if db.query(CaseAccess).filter_by(user_id=user.id, case_id=case.id).first():
+            raise HTTPException(409, "This user already has matter access")
+    else:
+        other_membership = None
+        user = User(name=data.name.strip(), email=invitation.email,
+                    password_hash=password_hash(data.password), role=invitation.role)
+        db.add(user)
+        db.flush()
+        db.add(Membership(user_id=user.id, firm_id=case.firm_id, role=invitation.role))
+    claim = db.execute(update(CaseInvitation).where(
+        CaseInvitation.id == invitation.id,
+        CaseInvitation.used_at.is_(None),
+        CaseInvitation.expires_at > now.replace(tzinfo=None),
+    ).values(used_at=now))
+    if claim.rowcount != 1:
+        db.rollback()
+        raise HTTPException(409, "Invitation was already claimed or expired")
+    db.add(CaseAccess(user_id=user.id, case_id=case.id, role=invitation.role))
+    db.add(Activity(case_id=case.id, user_id=invitation.invited_by,
+                    action="case_member_invited", details=f"A {invitation.role} accepted an invitation"))
+    db.commit()
+    return {"accepted": True, "case_id": case.id, "role": invitation.role,
+            "email": user.email}
+
+
+@app.delete("/cases/{case_id}/access/{user_id}")
+def revoke_case_access(case_id: int, user_id: int,
+                       user: User = Depends(current_user),
+                       db: Session = Depends(get_db)):
+    _, actor_access = require_case_access(case_id, user, db)
+    if actor_access.role != "partner":
+        raise HTTPException(403, "Only a matter partner can revoke access")
+    target = db.query(CaseAccess).filter_by(case_id=case_id, user_id=user_id).first()
+    if not target:
+        raise HTTPException(404, "Matter access not found")
+    if target.role == "partner":
+        remaining = db.query(CaseAccess).filter_by(case_id=case_id, role="partner").count()
+        if remaining <= 1:
+            raise HTTPException(409, "A matter must retain at least one partner")
+    db.delete(target)
+    db.add(Activity(case_id=case_id, user_id=user.id, action="case_access_revoked",
+                    details="Matter access revoked"))
+    db.commit()
+    return {"revoked": True, "case_id": case_id, "user_id": user_id}

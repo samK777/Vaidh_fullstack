@@ -27,3 +27,7 @@ def test_evidence_review_checks():
 
 def test_ai_rewrite_checks():
     run_check("ai_rewrite_checks.py")
+
+
+def test_invites_and_revocation_checks():
+    run_check("invite_revocation_checks.py")

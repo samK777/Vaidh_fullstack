@@ -57,6 +57,16 @@ current access and branch version, replaces only the selected occurrence, and
 uses a database version compare so one accepted attempt creates at most one
 revision. A stale result is rejected for review.
 
+## Invitations and access changes
+
+Matter partners can create single-use invitations for editor or reviewer roles
+with an expiry of 1–168 hours. The plaintext token is returned once; only its
+SHA-256 digest is stored. The invitee accepts with the invited email and account
+password, or creates a local account with the invited address. Partners can
+revoke a team member from the matter. Every case, document, branch, AI, and
+collaboration route checks current matter access, so an old bearer token cannot
+restore revoked access. The final partner cannot be removed.
+
 To intentionally rebuild a local database, run `python seed.py --reset`. This
 backs up an existing SQLite database beside the database file with the suffix
 `.pre-seed-backup`, clears application tables and encrypted uploads, then seeds

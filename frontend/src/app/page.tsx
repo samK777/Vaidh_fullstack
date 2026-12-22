@@ -100,6 +100,9 @@ export default function Home() {
   const [aiStatus, setAiStatus] = useState("");
   const [aiSuggestion, setAiSuggestion] = useState("");
   const [aiBehavior, setAiBehavior] = useState("normal");
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState("editor");
+  const [inviteToken, setInviteToken] = useState("");
   const [email, setEmail] = useState("maya@vaidh.demo");
   const [password, setPassword] = useState("maya123");
   const [loading, setLoading] = useState(false);
@@ -397,6 +400,39 @@ export default function Home() {
     }
   }
 
+  async function createInvite() {
+    if (!selected || !inviteEmail.trim() || !partner) return;
+    setBusy(true);
+    try {
+      const response = await request(`/cases/${selected.id}/invites`, token, {
+        method: "POST", body: JSON.stringify({ email: inviteEmail, role: inviteRole, expires_in_hours: 24 }),
+      });
+      const data = await response.json();
+      setInviteToken(data.invite_token);
+      setInviteEmail("");
+      setNotice(`Single-use ${data.role} invitation created. It expires ${new Date(data.expires_at).toLocaleString()}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not create invitation.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revokeAccess(memberId: number) {
+    if (!selected || !partner) return;
+    setBusy(true);
+    try {
+      await request(`/cases/${selected.id}/access/${memberId}`, token, { method: "DELETE" });
+      const response = await request(`/cases/${selected.id}/team`, token);
+      setTeam(await response.json());
+      setNotice("Matter access revoked. Future requests are checked against current access.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not revoke access.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function addComment() {
     if (!branch || !commentText.trim()) return;
     setBusy(true);
@@ -678,8 +714,18 @@ export default function Home() {
                 <span className="avatar small">{member.name.split(" ").map(x => x[0]).join("")}</span>
                 <div className="doc-info"><strong>{member.name}</strong><small>{member.email}</small></div>
                 <span className="access-pill">{member.role}</span>
+                {partner && member.id !== user.id && <button style={mutedAction} disabled={busy} onClick={() => revokeAccess(member.id)}>Revoke</button>}
               </div>)}
               {team.length === 0 && <div className="empty-state">No team members found for this matter.</div>}
+              {partner && <div style={{ borderTop: "1px solid #eeeaf4", marginTop: 18, paddingTop: 16 }}>
+                <h3>Invite to this matter</h3>
+                <input style={field} type="email" placeholder="Invitee email" value={inviteEmail} onChange={e => setInviteEmail(e.target.value)} />
+                <select style={{ ...field, marginTop: 8 }} value={inviteRole} onChange={e => setInviteRole(e.target.value)}>
+                  <option value="editor">Lawyer/editor</option><option value="reviewer">Reviewer</option>
+                </select>
+                <button style={mutedAction} disabled={busy || !inviteEmail.trim()} onClick={createInvite}>Create single-use invite</button>
+                {inviteToken && <p style={{ overflowWrap: "anywhere" }}>Invite token: <code>{inviteToken}</code></p>}
+              </div>}
             </div>
           </> : activeView === "documents" && selected ? <>
             <div style={panel}>
