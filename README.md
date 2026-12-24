@@ -133,5 +133,19 @@ This is an educational local prototype, not production legal software. Password
 credentials, session signing, Fernet key derivation, SQLite concurrency, and
 local file storage need a production security review before real client use.
 The importer maps the supplied logical matter IDs to the seeded local matter
-records by their known names; it does not yet provide general firm/client
-administration or invitations.
+records by their known names. General firm/client administration beyond the
+demo firms and seeded matters is outside this prototype's scope.
+
+## Document workspace
+
+Matter documents support nested folders, rename and move operations,
+case-scoped content search, secure document preview, download, and edited
+DOCX export. Preview and search enforce the same matter access checks as
+document downloads. DOCX export works on a downloaded copy and does not
+overwrite the encrypted source document.
+
+## AI assistance disclosure
+
+AI assistance was used during development for code review, debugging,
+implementation guidance, and documentation. All final code and workflows
+were reviewed and tested as part of the prototype.

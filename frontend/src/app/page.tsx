@@ -901,7 +901,7 @@ export default function Home() {
       anchor.download = `edited-${previewDocument.filename}`;
       anchor.click();
       URL.revokeObjectURL(url);
-      setNotice("Edited DOCX exported with source headings, emphasis, and list formatting preserved.");
+      setNotice("Edited DOCX exported. Original document structure and paragraph styles are retained; review formatting before final use.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "DOCX export failed.");
     }
