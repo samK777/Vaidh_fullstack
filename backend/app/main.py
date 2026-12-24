@@ -6,12 +6,13 @@ import secrets
 import base64
 import difflib
 import json
+from io import BytesIO
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Header
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import (
     create_engine, Column, Integer, String, DateTime, ForeignKey, Text,
     UniqueConstraint, update,
@@ -20,7 +21,7 @@ from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from cryptography.fernet import Fernet
 
 ROOT = Path(__file__).resolve().parent.parent
-STORAGE = ROOT / "storage"
+STORAGE = Path(os.getenv("VAIDH_STORAGE_DIR", str(ROOT / "storage")))
 STORAGE.mkdir(exist_ok=True)
 
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{ROOT / 'vaidh.db'}")
@@ -87,6 +88,25 @@ class Document(Base):
     uploaded_by = Column(Integer, ForeignKey("users.id"), nullable=False)
     version = Column(Integer, default=1)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class DocumentFolder(Base):
+    __tablename__ = "document_folders"
+    __table_args__ = (UniqueConstraint("case_id", "parent_id", "name", name="uq_folder_name"),)
+    id = Column(Integer, primary_key=True)
+    case_id = Column(Integer, ForeignKey("cases.id"), nullable=False)
+    name = Column(String, nullable=False)
+    parent_id = Column(Integer, ForeignKey("document_folders.id"), nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class DocumentPlacement(Base):
+    __tablename__ = "document_placements"
+    document_id = Column(Integer, ForeignKey("documents.id"), primary_key=True)
+    folder_id = Column(Integer, ForeignKey("document_folders.id"), nullable=True)
+    updated_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
 
 
 class SourceDocument(Base):
@@ -236,6 +256,39 @@ def require_case_access(case_id, user, db, write=False):
     return case, access
 
 
+def folder_path(db, folder_id):
+    names = []
+    visited = set()
+    while folder_id:
+        if folder_id in visited:
+            raise HTTPException(409, "Folder hierarchy contains a cycle")
+        visited.add(folder_id)
+        folder = db.query(DocumentFolder).filter_by(id=folder_id).first()
+        if not folder:
+            break
+        names.append(folder.name)
+        folder_id = folder.parent_id
+    return "/".join(reversed(names))
+
+
+def extract_document_text(filename, content):
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".pdf":
+        import pymupdf
+        document = pymupdf.open(stream=content, filetype="pdf")
+        return "\n\n".join(f"[Page {index + 1}]\n{page.get_text()}" for index, page in enumerate(document))
+    if suffix == ".docx":
+        from docx import Document as WordDocument
+        word = WordDocument(BytesIO(content))
+        texts = [paragraph.text for paragraph in word.paragraphs]
+        for table in word.tables:
+            texts.extend(cell.text for row in table.rows for cell in row.cells)
+        return "\n".join(texts)
+    if suffix == ".txt":
+        return content.decode("utf-8", errors="replace")
+    return ""
+
+
 def seed_database(db):
     if db.query(User).first():
         return
@@ -340,6 +393,30 @@ class EvidenceCorrectionRequest(BaseModel):
     note: str = ""
 
 
+class FolderCreate(BaseModel):
+    name: str
+    parent_id: int | None = None
+
+
+class FolderUpdate(BaseModel):
+    name: str | None = None
+    parent_id: int | None = None
+
+
+class DocumentLocationUpdate(BaseModel):
+    folder_id: int | None = None
+    filename: str | None = None
+
+
+class DocxEdit(BaseModel):
+    paragraph_index: int
+    text: str
+
+
+class DocxExportRequest(BaseModel):
+    edits: list[DocxEdit] = Field(default_factory=list)
+
+
 class AIRequest(BaseModel):
     selected_text: str
     instruction: str = "Improve clarity and professionalism"
@@ -428,9 +505,14 @@ def list_documents(case_id: int, user: User = Depends(current_user),
             SourceDocument.document_id.in_([doc.id for doc in docs])
         ).all()
     } if docs else {}
+    placements = {item.document_id: item for item in db.query(DocumentPlacement).filter(
+        DocumentPlacement.document_id.in_([doc.id for doc in docs])
+    ).all()} if docs else {}
     return [{
         "id": d.id, "filename": d.filename, "version": d.version,
         "created_at": d.created_at.isoformat(),
+        "folder_id": placements[d.id].folder_id if d.id in placements else None,
+        "folder_path": folder_path(db, placements[d.id].folder_id) if d.id in placements and placements[d.id].folder_id else "",
         "source": ({
             "source_id": source_rows[d.id].source_id,
             "source_revision": source_rows[d.id].source_revision,
@@ -441,6 +523,100 @@ def list_documents(case_id: int, user: User = Depends(current_user),
             "imported_at": source_rows[d.id].imported_at.isoformat(),
         } if d.id in source_rows else None)
     } for d in docs]
+
+
+@app.post("/cases/{case_id}/folders")
+def create_document_folder(case_id: int, data: FolderCreate,
+                           user: User = Depends(current_user), db: Session = Depends(get_db)):
+    require_case_access(case_id, user, db, write=True)
+    name = data.name.strip()
+    if not name or "/" in name or "\\" in name:
+        raise HTTPException(400, "Enter a folder name without path separators")
+    if data.parent_id:
+        parent = db.query(DocumentFolder).filter_by(id=data.parent_id, case_id=case_id).first()
+        if not parent:
+            raise HTTPException(404, "Parent folder not found")
+    if db.query(DocumentFolder).filter_by(case_id=case_id, parent_id=data.parent_id, name=name).first():
+        raise HTTPException(409, "A folder with this name already exists here")
+    folder = DocumentFolder(case_id=case_id, name=name, parent_id=data.parent_id, created_by=user.id)
+    db.add(folder)
+    db.commit()
+    db.refresh(folder)
+    return {"id": folder.id, "case_id": case_id, "name": folder.name,
+            "parent_id": folder.parent_id, "path": folder_path(db, folder.id)}
+
+
+@app.get("/cases/{case_id}/folders")
+def list_document_folders(case_id: int, user: User = Depends(current_user),
+                          db: Session = Depends(get_db)):
+    require_case_access(case_id, user, db)
+    folders = db.query(DocumentFolder).filter_by(case_id=case_id).order_by(DocumentFolder.name).all()
+    return [{"id": folder.id, "name": folder.name, "parent_id": folder.parent_id,
+             "path": folder_path(db, folder.id)} for folder in folders]
+
+
+@app.patch("/folders/{folder_id}")
+def update_document_folder(folder_id: int, data: FolderUpdate,
+                           user: User = Depends(current_user), db: Session = Depends(get_db)):
+    folder = db.query(DocumentFolder).filter_by(id=folder_id).first()
+    if not folder:
+        raise HTTPException(404, "Folder not found")
+    require_case_access(folder.case_id, user, db, write=True)
+    new_name = data.name.strip() if data.name is not None else folder.name
+    new_parent_id = data.parent_id if "parent_id" in data.model_fields_set else folder.parent_id
+    if not new_name or "/" in new_name or "\\" in new_name:
+        raise HTTPException(400, "Enter a folder name without path separators")
+    if new_parent_id == folder.id:
+        raise HTTPException(409, "A folder cannot contain itself")
+    if new_parent_id:
+        parent = db.query(DocumentFolder).filter_by(id=new_parent_id, case_id=folder.case_id).first()
+        if not parent:
+            raise HTTPException(404, "Parent folder not found")
+        ancestor_id = parent.id
+        while ancestor_id:
+            if ancestor_id == folder.id:
+                raise HTTPException(409, "A folder cannot be moved inside its descendant")
+            ancestor = db.query(DocumentFolder).filter_by(id=ancestor_id).first()
+            ancestor_id = ancestor.parent_id if ancestor else None
+    duplicate = db.query(DocumentFolder).filter_by(case_id=folder.case_id,
+        parent_id=new_parent_id, name=new_name).filter(DocumentFolder.id != folder.id).first()
+    if duplicate:
+        raise HTTPException(409, "A folder with this name already exists here")
+    folder.name, folder.parent_id = new_name, new_parent_id
+    db.commit()
+    return {"id": folder.id, "name": folder.name, "parent_id": folder.parent_id,
+            "path": folder_path(db, folder.id)}
+
+
+@app.patch("/documents/{document_id}/location")
+def update_document_location(document_id: int, data: DocumentLocationUpdate,
+                             user: User = Depends(current_user), db: Session = Depends(get_db)):
+    doc = db.query(Document).filter_by(id=document_id).first()
+    if not doc:
+        raise HTTPException(404, "Document not found")
+    require_case_access(doc.case_id, user, db, write=True)
+    placement = db.query(DocumentPlacement).filter_by(document_id=doc.id).first()
+    if data.folder_id:
+        folder = db.query(DocumentFolder).filter_by(id=data.folder_id, case_id=doc.case_id).first()
+        if not folder:
+            raise HTTPException(404, "Destination folder not found")
+    if data.filename is not None:
+        filename = Path(data.filename.strip()).name
+        if not filename:
+            raise HTTPException(400, "Filename is required")
+        doc.filename = filename
+    if not placement:
+        placement = DocumentPlacement(document_id=doc.id, updated_by=user.id)
+        db.add(placement)
+    if "folder_id" in data.model_fields_set:
+        placement.folder_id = data.folder_id
+    placement.updated_by = user.id
+    placement.updated_at = datetime.now(timezone.utc)
+    db.add(Activity(case_id=doc.case_id, user_id=user.id, action="document_moved_or_renamed",
+                    details="Document location updated"))
+    db.commit()
+    return {"id": doc.id, "filename": doc.filename, "folder_id": placement.folder_id,
+            "folder_path": folder_path(db, placement.folder_id) if placement.folder_id else ""}
 
 
 @app.get("/cases/{case_id}/evidence-review")
@@ -557,6 +733,8 @@ async def upload_document(case_id: int, file: UploadFile = File(...),
         stored_name=stored_name, uploaded_by=user.id
     )
     db.add(doc)
+    db.flush()
+    db.add(DocumentPlacement(document_id=doc.id, folder_id=None, updated_by=user.id))
     db.add(Activity(
         case_id=case_id, user_id=user.id,
         action="document_uploaded", details="Document uploaded"
@@ -582,6 +760,90 @@ def download_document(document_id: int, user: User = Depends(current_user),
         content=content,
         media_type="application/octet-stream",
         headers={"Content-Disposition": f'attachment; filename="{doc.filename}"'}
+    )
+
+
+@app.get("/documents/{document_id}/preview")
+def preview_document(document_id: int, user: User = Depends(current_user),
+                     db: Session = Depends(get_db)):
+    doc = db.query(Document).filter_by(id=document_id).first()
+    if not doc:
+        raise HTTPException(404, "Document not found")
+    require_case_access(doc.case_id, user, db)
+    path = STORAGE / doc.stored_name
+    if not path.exists():
+        raise HTTPException(404, "Source unavailable")
+    content = cipher.decrypt(path.read_bytes())
+    return {"id": doc.id, "filename": doc.filename,
+            "text": extract_document_text(doc.filename, content)}
+
+
+@app.get("/cases/{case_id}/search")
+def search_case_documents(case_id: int, q: str = "",
+                          user: User = Depends(current_user), db: Session = Depends(get_db)):
+    require_case_access(case_id, user, db)
+    term = q.strip().casefold()
+    if len(term) < 2:
+        raise HTTPException(400, "Enter at least two search characters")
+    results = []
+    docs = db.query(Document).filter_by(case_id=case_id).all()
+    for doc in docs:
+        path = STORAGE / doc.stored_name
+        if not path.exists():
+            continue
+        content = cipher.decrypt(path.read_bytes())
+        text = extract_document_text(doc.filename, content)
+        candidate = f"{doc.filename}\n{text}"
+        position = candidate.casefold().find(term)
+        if position < 0:
+            continue
+        start = max(0, position - 100)
+        end = min(len(candidate), position + len(term) + 160)
+        placement = db.query(DocumentPlacement).filter_by(document_id=doc.id).first()
+        results.append({"document_id": doc.id, "filename": doc.filename,
+                        "folder_path": folder_path(db, placement.folder_id) if placement and placement.folder_id else "",
+                        "snippet": candidate[start:end].replace("\n", " "),
+                        "source": db.query(SourceDocument).filter_by(document_id=doc.id).first().source_revision
+                        if db.query(SourceDocument).filter_by(document_id=doc.id).first() else None})
+    return results
+
+
+@app.post("/documents/{document_id}/docx-export")
+def export_edited_docx(document_id: int, data: DocxExportRequest,
+                       user: User = Depends(current_user), db: Session = Depends(get_db)):
+    from docx import Document as WordDocument
+    from fastapi.responses import Response
+    doc = db.query(Document).filter_by(id=document_id).first()
+    if not doc:
+        raise HTTPException(404, "Document not found")
+    require_case_access(doc.case_id, user, db, write=True)
+    if Path(doc.filename).suffix.lower() != ".docx":
+        raise HTTPException(400, "DOCX export requires a DOCX source")
+    path = STORAGE / doc.stored_name
+    if not path.exists():
+        raise HTTPException(404, "Source unavailable")
+    content = cipher.decrypt(path.read_bytes())
+    word = WordDocument(BytesIO(content))
+    seen = set()
+    for edit in data.edits:
+        if edit.paragraph_index in seen:
+            raise HTTPException(400, "Edit each paragraph at most once")
+        seen.add(edit.paragraph_index)
+        if not 0 <= edit.paragraph_index < len(word.paragraphs):
+            raise HTTPException(400, f"Paragraph index {edit.paragraph_index} is outside the document")
+        paragraph = word.paragraphs[edit.paragraph_index]
+        if paragraph.runs:
+            paragraph.runs[0].text = edit.text
+            for run in paragraph.runs[1:]:
+                run.text = ""
+        else:
+            paragraph.add_run(edit.text)
+    output = BytesIO()
+    word.save(output)
+    return Response(
+        content=output.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="edited-{Path(doc.filename).name}"'},
     )
 
 

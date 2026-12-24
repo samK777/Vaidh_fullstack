@@ -9,6 +9,7 @@ def test_seed_import_is_repeatable_and_preserves_source_revisions(tmp_path):
     env = os.environ.copy()
     env["DATABASE_URL"] = f"sqlite:///{database}"
     env["VAIDH_SECRET"] = "isolated-seed-test-secret"
+    env["VAIDH_STORAGE_DIR"] = str(tmp_path / "storage")
     for _ in range(2):
         result = subprocess.run(
             [sys.executable, "seed.py"], cwd=os.path.dirname(__file__),

@@ -153,3 +153,86 @@ button { cursor: pointer; }
   .matter-summary { align-items: flex-start; gap: 12px; flex-direction: column; }
   .footer { gap: 8px; flex-direction: column; }
 }
+
+/* VAIDH — refined document workspace */
+.document-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 16px;
+  min-height: 66px;
+  transition: background 0.18s ease;
+}
+
+.document-row:hover {
+  background: #faf9fc;
+}
+
+.doc-icon {
+  flex: 0 0 38px;
+}
+
+.doc-info {
+  flex: 1;
+  min-width: 0;
+  gap: 5px;
+}
+
+.doc-info strong {
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.5;
+}
+
+.doc-info small {
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.document-row .icon-button {
+  flex: 0 0 35px;
+  width: 35px;
+  height: 35px;
+  margin-left: 0;
+  cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease;
+}
+
+.document-row .icon-button:hover {
+  background: #e9e3f2;
+  color: #40345f;
+}
+
+.document-row select {
+  max-width: 145px;
+  min-width: 105px;
+  padding: 8px 10px;
+  border: 1px solid #e5e0eb;
+  border-radius: 7px;
+  background: white;
+  color: #40345f;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.document-row select:focus,
+.document-row select:focus-visible {
+  outline: 2px solid #c9bddf;
+  outline-offset: 2px;
+}
+
+@media (max-width: 650px) {
+  .document-row {
+    flex-wrap: wrap;
+    padding: 13px 10px;
+  }
+
+  .doc-info {
+    flex-basis: calc(100% - 60px);
+  }
+
+  .document-row .icon-button:first-of-type {
+    margin-left: auto;
+  }
+}

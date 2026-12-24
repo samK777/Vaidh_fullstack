@@ -43,3 +43,7 @@ def test_three_way_merge_checks():
 
 def test_collaboration_latency_measurement():
     run_check("collaboration_latency_check.py")
+
+
+def test_document_workflows():
+    run_check("document_workflow_checks.py")

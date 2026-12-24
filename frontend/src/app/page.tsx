@@ -17,8 +17,10 @@ type Matter = {
 };
 type DocumentItem = {
   id: number; filename: string; original_name?: string;
+  folder_id?: number | null; folder_path?: string;
   source?: { source_id: string; source_revision: number; sha256: string; replaces_source_revision?: number | null } | null;
 };
+type FolderItem = { id: number; name: string; parent_id: number | null; path: string };
 type EvidenceReview = { matter_id: string | null; fields: Array<{
   key: string; label: string; sources: Array<{ source_id: string; source_revision: number;
     reference: string; value: string; status: string; document_id: number | null; filename?: string }>;
@@ -96,6 +98,12 @@ export default function Home() {
   const [activeView, setActiveView] = useState("overview");
   const [team, setTeam] = useState<Array<{id:number; name:string; email:string; role:string}>>([]);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [folders, setFolders] = useState<FolderItem[]>([]);
+  const [currentFolderId, setCurrentFolderId] = useState<number | null>(null);
+  const [documentSearch, setDocumentSearch] = useState("");
+  const [searchResults, setSearchResults] = useState<Array<{ document_id: number; filename: string; snippet: string; folder_path: string }>>([]);
+  const [previewDocument, setPreviewDocument] = useState<{ id: number; filename: string; text: string } | null>(null);
+  const [docxEditedText, setDocxEditedText] = useState("");
   const [evidenceReview, setEvidenceReview] = useState<EvidenceReview | null>(null);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -238,6 +246,10 @@ export default function Home() {
       setDocuments(Array.isArray(data) ? data : data.documents || []);
       const evidenceResponse = await request(`/cases/${matter.id}/evidence-review`, token);
       setEvidenceReview(await evidenceResponse.json());
+      const folderResponse = await request(`/cases/${matter.id}/folders`, token);
+      setFolders(await folderResponse.json());
+      setCurrentFolderId(null);
+      setSearchResults([]);
       await loadDrafts(matter.id);
       await loadBranches(matter.id);
       const teamResponse = await request(`/cases/${matter.id}/team`, token);
@@ -772,7 +784,13 @@ export default function Home() {
     try {
       const body = new FormData();
       body.append("file", file);
-      await request(`/cases/${selected.id}/documents`, token, { method: "POST", body });
+      const uploadResponse = await request(`/cases/${selected.id}/documents`, token, { method: "POST", body });
+      const uploaded = await uploadResponse.json();
+      if (currentFolderId) {
+        await request(`/documents/${uploaded.id}/location`, token, {
+          method: "PATCH", body: JSON.stringify({ folder_id: currentFolderId }),
+        });
+      }
       setNotice("Document uploaded successfully.");
       const response = await request(`/cases/${selected.id}/documents`, token);
       setDocuments(await response.json());
@@ -780,6 +798,112 @@ export default function Home() {
       setError(err instanceof Error ? err.message : "Upload failed.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function createFolder() {
+    if (!selected || !canEdit) return;
+    const name = window.prompt("New folder name:");
+    if (!name?.trim()) return;
+    try {
+      const response = await request(`/cases/${selected.id}/folders`, token, {
+        method: "POST", body: JSON.stringify({ name, parent_id: currentFolderId }),
+      });
+      const folder = await response.json();
+      const list = await request(`/cases/${selected.id}/folders`, token);
+      setFolders(await list.json());
+      setCurrentFolderId(folder.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not create folder.");
+    }
+  }
+
+  async function renameCurrentFolder() {
+    if (!currentFolderId || !canEdit) return;
+    const folder = folders.find(item => item.id === currentFolderId);
+    if (!folder) return;
+    const name = window.prompt("Rename folder:", folder.name);
+    if (!name?.trim()) return;
+    try {
+      await request(`/folders/${folder.id}`, token, { method: "PATCH", body: JSON.stringify({ name }) });
+      const list = await request(`/cases/${selected!.id}/folders`, token);
+      setFolders(await list.json());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not rename folder.");
+    }
+  }
+
+  async function moveDocument(doc: DocumentItem, folderId: number | null) {
+    try {
+      await request(`/documents/${doc.id}/location`, token, {
+        method: "PATCH", body: JSON.stringify({ folder_id: folderId }),
+      });
+      const response = await request(`/cases/${selected!.id}/documents`, token);
+      setDocuments(await response.json());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not move document.");
+    }
+  }
+
+  async function renameDocument(doc: DocumentItem) {
+    const filename = window.prompt("Rename document:", doc.filename);
+    if (!filename?.trim()) return;
+    try {
+      await request(`/documents/${doc.id}/location`, token, {
+        method: "PATCH", body: JSON.stringify({ filename }),
+      });
+      const response = await request(`/cases/${selected!.id}/documents`, token);
+      setDocuments(await response.json());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not rename document.");
+    }
+  }
+
+  async function previewFile(doc: DocumentItem) {
+    try {
+      const response = await request(`/documents/${doc.id}/preview`, token);
+      const data = await response.json();
+      setPreviewDocument(data);
+      setDocxEditedText(data.text);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Preview failed.");
+    }
+  }
+
+  async function searchDocuments() {
+    if (!selected || documentSearch.trim().length < 2) return;
+    try {
+      const response = await request(`/cases/${selected.id}/search?q=${encodeURIComponent(documentSearch)}`, token);
+      setSearchResults(await response.json());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Search failed.");
+    }
+  }
+
+  async function exportEditedDocx() {
+    if (!previewDocument || !canEdit) return;
+    const original = previewDocument.text.split("\n");
+    const edited = docxEditedText.split("\n");
+    if (original.length !== edited.length) {
+      setError("Keep the paragraph count unchanged for this formatting-preserving DOCX export.");
+      return;
+    }
+    try {
+      const response = await request(`/documents/${previewDocument.id}/docx-export`, token, {
+        method: "POST", body: JSON.stringify({ edits: edited.flatMap((text, paragraph_index) =>
+          text === original[paragraph_index] ? [] : [{ paragraph_index, text }]
+        ) }),
+      });
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `edited-${previewDocument.filename}`;
+      anchor.click();
+      URL.revokeObjectURL(url);
+      setNotice("Edited DOCX exported with source headings, emphasis, and list formatting preserved.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "DOCX export failed.");
     }
   }
 
@@ -855,6 +979,7 @@ export default function Home() {
     `${m.name} ${m.client_name || ""} ${m.description || ""}`
       .toLowerCase().includes(query.toLowerCase())
   );
+  const visibleDocuments = documents.filter(doc => doc.folder_id === currentFolderId);
 
   const panel: React.CSSProperties = {
     background: "white", border: "1px solid #e9e5ed", borderRadius: 14,
@@ -873,6 +998,29 @@ export default function Home() {
   const mutedAction: React.CSSProperties = {
     ...action, background: "#eeeaf4", color: "#40345f",
   };
+  const folderTools = <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "12px 0" }}>
+    <select style={{ ...field, maxWidth: 280 }} value={currentFolderId ?? "root"}
+      onChange={e => setCurrentFolderId(e.target.value === "root" ? null : Number(e.target.value))}>
+      <option value="root">Main folder</option>
+      {folders.map(folder => <option key={folder.id} value={folder.id}>{folder.path}</option>)}
+    </select>
+    {canEdit && <button style={mutedAction} onClick={createFolder}>Create nested folder here</button>}
+    {canEdit && currentFolderId !== null && <button style={mutedAction} onClick={renameCurrentFolder}>Rename current folder</button>}
+    <input style={{ ...field, maxWidth: 250 }} placeholder="Search files in this matter" value={documentSearch}
+      onChange={e => setDocumentSearch(e.target.value)} onKeyDown={e => { if (e.key === "Enter") void searchDocuments(); }} />
+    <button style={mutedAction} onClick={searchDocuments}><Search size={15} /> Search</button>
+  </div>;
+  const renderDocument = (doc: DocumentItem) => <div className="document-row" key={doc.id}>
+    <span className="doc-icon"><FileText size={20} /></span>
+    <div className="doc-info"><strong>{doc.filename}</strong><small>{doc.folder_path || "Main folder"}{doc.source ? ` · Source v${doc.source.source_revision}` : " · Uploaded document"}</small></div>
+    <button className="icon-button" onClick={() => void previewFile(doc)} title="Preview"><Eye size={17} /></button>
+    {canEdit && <button className="icon-button" onClick={() => void renameDocument(doc)} title="Rename"><FileText size={17} /></button>}
+    {canEdit && <select aria-label={`Move ${doc.filename}`} value={doc.folder_id ?? ""}
+      onChange={e => void moveDocument(doc, e.target.value ? Number(e.target.value) : null)}>
+      <option value="">Main folder</option>{folders.map(folder => <option key={folder.id} value={folder.id}>{folder.path}</option>)}
+    </select>}
+    <button className="icon-button" onClick={() => void downloadFile(doc)} title="Download"><Download size={18} /></button>
+  </div>;
 
   if (!user) return (
     <main className="login-page">
@@ -1000,12 +1148,48 @@ export default function Home() {
                   <input type="file" hidden disabled={busy || !canEdit} onChange={e => uploadFile(e.target.files?.[0])} />
                 </label>
               </div>
-              {documents.map(doc => <div className="document-row" key={doc.id}>
-                <span className="doc-icon"><FileText size={20} /></span>
-                <div className="doc-info"><strong>{doc.filename}</strong><small>Stored securely in this matter</small></div>
-                <button className="icon-button" onClick={() => downloadFile(doc)} title="Download"><Download size={18} /></button>
+              {folderTools}
+              {searchResults.map(result => <div className="document-row" key={`search-${result.document_id}`}>
+                <div className="doc-info"><strong>{result.filename}</strong><small>{result.folder_path || "Main folder"} · {result.snippet}</small></div>
+                <button className="icon-button" onClick={() => void previewFile({ id: result.document_id, filename: result.filename })} title="Preview"><Eye size={17} /></button>
               </div>)}
-              {documents.length === 0 && <div className="empty-state">No documents uploaded to this matter yet.</div>}
+              {visibleDocuments.map(renderDocument)}
+              {visibleDocuments.length === 0 && <div className="empty-state">No documents in this folder.</div>}
+          {previewDocument && (
+            <div style={{
+              ...panel,
+              marginTop: 20,
+              border: "1px solid #ded6eb",
+              maxHeight: "75vh",
+              overflowY: "auto",
+            }}>
+              <div className="section-heading">
+                <div>
+                  <span className="eyebrow">DOCUMENT PREVIEW</span>
+                  <h2><FileText size={20} /> {previewDocument.filename}</h2>
+                </div>
+                <button
+                  className="secondary"
+                  onClick={() => setPreviewDocument(null)}
+                >
+                  Close preview
+                </button>
+              </div>
+              <pre style={{
+                whiteSpace: "pre-wrap",
+                overflowWrap: "anywhere",
+                lineHeight: 1.8,
+                fontFamily: "inherit",
+                fontSize: 14,
+                color: "#302b3b",
+                background: "#faf9fc",
+                padding: 20,
+                borderRadius: 10,
+                maxHeight: "55vh",
+                overflowY: "auto",
+              }}>{previewDocument.text}</pre>
+            </div>
+          )}
             </div>
           </> : !selected ? <>
             <div className="stats-grid">
@@ -1061,12 +1245,13 @@ export default function Home() {
                   <input type="file" hidden disabled={busy || !canEdit} onChange={e => uploadFile(e.target.files?.[0])} />
                 </label>
               </div>
-              {documents.map(doc => <div className="document-row" key={doc.id}>
-                <span className="doc-icon"><FileText size={20} /></span>
-                <div className="doc-info"><strong>{doc.filename}</strong><small>Stored securely in this matter</small></div>
-                <button className="icon-button" onClick={() => downloadFile(doc)} title="Download"><Download size={18} /></button>
+              {folderTools}
+              {searchResults.map(result => <div className="document-row" key={`search-${result.document_id}`}>
+                <div className="doc-info"><strong>{result.filename}</strong><small>{result.folder_path || "Main folder"} · {result.snippet}</small></div>
+                <button className="icon-button" onClick={() => void previewFile({ id: result.document_id, filename: result.filename })} title="Preview"><Eye size={17} /></button>
               </div>)}
-              {documents.length === 0 && <div className="empty-state"><FolderOpen size={28} /><strong>No documents yet</strong><span>Upload a document to get this matter started.</span></div>}
+              {visibleDocuments.map(renderDocument)}
+              {visibleDocuments.length === 0 && <div className="empty-state"><FolderOpen size={28} /><strong>No documents in this folder</strong><span>Upload a document or choose another folder.</span></div>}
             </div>
 
             <div style={panel}>
